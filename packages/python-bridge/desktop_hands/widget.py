@@ -516,10 +516,9 @@ class HmanClippyWidget:
     GREEN = "#22c55e"
     RED = "#ef4444"
 
-    DOCK_W = 246
-    DOCK_H = 62
-    BUBBLE_W = 336
-    DEBUG_BUBBLE_W = 456
+    MINI_SIZE = 66
+    EXPANDED_W = 368
+    DEBUG_W = 468
 
     def __init__(self, base_url: str = "http://127.0.0.1:8765", token: str | None = None) -> None:
         self.client = WidgetBridgeClient(base_url=base_url, token=token)
@@ -544,6 +543,12 @@ class HmanClippyWidget:
         self._poll_inflight: bool = False
         self._voice_inflight: bool = False
         self._pending_conf_id: str | None = None
+        self._win_w: int = self.EXPANDED_W
+        self._win_h: int = 160
+        self._win_x: int = 0
+        self._win_y: int = 0
+        self._anchor_right: int = 0
+        self._anchor_bottom: int = 0
 
     def _apply_win32_style(self, tk_win: Any) -> None:
         try:
@@ -587,19 +592,22 @@ class HmanClippyWidget:
         self.root.attributes("-topmost", True)
         self.root.configure(bg=self.BORDER)
 
-        # Dock in bottom-right of primary monitor work area
+        # Anchor bottom-right inside primary monitor work area (single unified window!)
         self._topology = query_live_topology()
-        dock_x, dock_y = compute_widget_dock_position(self._topology, self.DOCK_W, self.DOCK_H)
-        self._dock_x = dock_x
-        self._dock_y = dock_y
-        self.root.geometry(format_tk_geometry(self.DOCK_W, self.DOCK_H, dock_x, dock_y))
+        dock_x, dock_y = compute_widget_dock_position(self._topology, self.MINI_SIZE, self.MINI_SIZE)
+        self._anchor_right = dock_x + self.MINI_SIZE
+        self._anchor_bottom = dock_y + self.MINI_SIZE
 
-        # ── Compact Dock Bar (Clippy Orb + Mic + Arm + Stop) ──
-        dock_inner = tk.Frame(self.root, bg=self.BG, padx=6, pady=4)
-        dock_inner.pack(fill="both", expand=True, padx=1, pady=1)
+        # ── Single Unified Card Container ──
+        self.card_inner = tk.Frame(self.root, bg=self.BG, padx=7, pady=7)
+        self.card_inner.pack(fill="both", expand=True, padx=1, pady=1)
+
+        # Top Row: Always shows the Clippy .HMAN Face Orb; when expanded also shows header controls
+        self.top_bar = tk.Frame(self.card_inner, bg=self.BG)
+        self.top_bar.pack(fill="x")
 
         self.orb_canvas = tk.Canvas(
-            dock_inner,
+            self.top_bar,
             width=50,
             height=50,
             bg=self.BG,
@@ -607,19 +615,20 @@ class HmanClippyWidget:
             bd=0,
             cursor="hand2",
         )
-        self.orb_canvas.pack(side="left", padx=(0, 6))
+        self.orb_canvas.pack(side="left")
         self.orb_canvas.bind("<ButtonPress-1>", self._on_drag_start)
         self.orb_canvas.bind("<B1-Motion>", self._on_drag_motion)
         self.orb_canvas.bind("<ButtonRelease-1>", self._on_orb_release)
 
-        btn_col = tk.Frame(dock_inner, bg=self.BG)
-        btn_col.pack(side="left", fill="both", expand=True)
+        # Header meta & mode pills (hidden when minimized to super-simple face!)
+        self.hdr_right = tk.Frame(self.top_bar, bg=self.BG)
+        self.hdr_right.pack(side="left", fill="both", expand=True, padx=(8, 0))
 
-        top_row = tk.Frame(btn_col, bg=self.BG)
-        top_row.pack(fill="x", pady=(1, 3))
+        hdr_top = tk.Frame(self.hdr_right, bg=self.BG)
+        hdr_top.pack(fill="x")
 
         self.brand_lbl = tk.Label(
-            top_row,
+            hdr_top,
             text=".HMAN",
             fg=self.TEXT,
             bg=self.BG,
@@ -631,106 +640,8 @@ class HmanClippyWidget:
         self.brand_lbl.bind("<B1-Motion>", self._on_drag_motion)
         self.brand_lbl.bind("<ButtonRelease-1>", self._on_drag_end)
 
-        self.mode_btn = tk.Button(
-            top_row,
-            text="Dry Run",
-            command=self._toggle_armed_mode,
-            bg="#1e293b",
-            fg=self.CYAN,
-            activebackground="#334155",
-            activeforeground=self.TEXT,
-            relief="flat",
-            bd=0,
-            padx=7,
-            pady=1,
-            font=("Segoe UI", 8, "bold"),
-            cursor="hand2",
-        )
-        self.mode_btn.pack(side="right", padx=(4, 0))
-
-        action_row = tk.Frame(btn_col, bg=self.BG)
-        action_row.pack(fill="x")
-
-        self.mic_btn = tk.Button(
-            action_row,
-            text="Speak",
-            command=self._toggle_voice,
-            bg=self.SURFACE,
-            fg=self.TEXT,
-            activebackground="#1e293b",
-            activeforeground=self.TEXT,
-            relief="flat",
-            bd=0,
-            padx=10,
-            pady=3,
-            font=("Segoe UI", 8, "bold"),
-            cursor="hand2",
-        )
-        self.mic_btn.pack(side="left", fill="x", expand=True, padx=(0, 4))
-
-        self.bubble_btn = tk.Button(
-            action_row,
-            text="Chat",
-            command=self._toggle_bubble,
-            bg=self.SURFACE,
-            fg=self.MUTED,
-            activebackground="#1e293b",
-            activeforeground=self.TEXT,
-            relief="flat",
-            bd=0,
-            padx=7,
-            pady=3,
-            font=("Segoe UI", 8, "bold"),
-            cursor="hand2",
-        )
-        self.bubble_btn.pack(side="left", padx=(0, 4))
-
-        self.stop_btn = tk.Button(
-            action_row,
-            text="STOP",
-            command=self._handle_stop,
-            bg="#991b1b",
-            fg="#ffffff",
-            activebackground=self.RED,
-            activeforeground="#ffffff",
-            relief="flat",
-            bd=0,
-            padx=7,
-            pady=3,
-            font=("Segoe UI", 8, "bold"),
-            cursor="hand2",
-        )
-        self.stop_btn.pack(side="left")
-
-        # ── Floating Speech Bubble (above the Clippy Orb) ──
-        self.bubble = tk.Toplevel(self.root)
-        self.bubble.overrideredirect(True)
-        self.bubble.attributes("-topmost", True)
-        self.bubble.configure(bg=self.BORDER)
-
-        b_inner = tk.Frame(self.bubble, bg=self.BG, padx=10, pady=8)
-        b_inner.pack(fill="both", expand=True, padx=1, pady=1)
-
-        # Bubble Header
-        b_hdr = tk.Frame(b_inner, bg=self.BG)
-        b_hdr.pack(fill="x", pady=(0, 6))
-        self.status_lbl = tk.Label(
-            b_hdr,
-            text="Connecting to .HMAN…",
-            fg=self.CYAN,
-            bg=self.BG,
-            font=("Segoe UI", 9, "bold"),
-            anchor="w",
-            justify="left",
-            wraplength=260,
-        )
-        self.status_lbl.pack(side="left", fill="x", expand=True)
-        self.status_lbl.bind("<ButtonPress-1>", self._on_drag_start)
-        self.status_lbl.bind("<B1-Motion>", self._on_drag_motion)
-        self.status_lbl.bind("<ButtonRelease-1>", self._on_drag_end)
-
         tk.Button(
-            b_hdr,
+            hdr_top,
             text="–",
             command=self._toggle_bubble,
             bg=self.BG,
@@ -739,13 +650,30 @@ class HmanClippyWidget:
             activeforeground=self.TEXT,
             relief="flat",
             bd=0,
-            padx=4,
+            padx=5,
             font=("Segoe UI", 10, "bold"),
             cursor="hand2",
         ).pack(side="right")
 
+        self.mode_btn = tk.Button(
+            hdr_top,
+            text="Dry Run",
+            command=self._toggle_armed_mode,
+            bg="#1e293b",
+            fg=self.CYAN,
+            activebackground="#334155",
+            activeforeground=self.TEXT,
+            relief="flat",
+            bd=0,
+            padx=8,
+            pady=1,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+        )
+        self.mode_btn.pack(side="right", padx=(4, 2))
+
         self.lat_lbl = tk.Label(
-            b_hdr,
+            hdr_top,
             text="",
             fg=self.MUTED,
             bg=self.BG,
@@ -754,8 +682,31 @@ class HmanClippyWidget:
         )
         self.lat_lbl.pack(side="right")
 
+        self.status_lbl = tk.Label(
+            self.hdr_right,
+            text="Connecting to .HMAN…",
+            fg=self.CYAN,
+            bg=self.BG,
+            font=("Segoe UI", 8, "bold"),
+            anchor="w",
+            justify="left",
+            wraplength=280,
+            cursor="fleur",
+        )
+        self.status_lbl.pack(fill="x", pady=(3, 0))
+        self.status_lbl.bind("<ButtonPress-1>", self._on_drag_start)
+        self.status_lbl.bind("<B1-Motion>", self._on_drag_motion)
+        self.status_lbl.bind("<ButtonRelease-1>", self._on_drag_end)
+
+        # ── Expandable Body (hidden when minimized to super-simple face!) ──
+        self.body_frame = tk.Frame(self.card_inner, bg=self.BG)
+        self.body_frame.pack(fill="both", expand=True, pady=(6, 0))
+
+        # Subtle divider inside the single unified card
+        tk.Frame(self.body_frame, bg="#1e293b", height=1).pack(fill="x", pady=(0, 7))
+
         # Inline Gate 5 Passphrase Unlock Bar (hidden automatically once unlocked)
-        self.g5_frame = tk.Frame(b_inner, bg="#291d0b", padx=6, pady=5)
+        self.g5_frame = tk.Frame(self.body_frame, bg="#291d0b", padx=6, pady=5)
         tk.Label(
             self.g5_frame,
             text="G5 Voice Locked:",
@@ -790,7 +741,7 @@ class HmanClippyWidget:
         ).pack(side="right")
 
         # Inline Consequential Approval Card (hidden unless consequential action needs OK)
-        self.conf_frame = tk.Frame(b_inner, bg="#2a1515", padx=7, pady=6)
+        self.conf_frame = tk.Frame(self.body_frame, bg="#2a1515", padx=7, pady=6)
         self.conf_lbl = tk.Label(
             self.conf_frame,
             text="",
@@ -799,7 +750,7 @@ class HmanClippyWidget:
             font=("Segoe UI", 8, "bold"),
             anchor="w",
             justify="left",
-            wraplength=286,
+            wraplength=320,
         )
         self.conf_lbl.pack(fill="x", pady=(0, 5))
         conf_btns = tk.Frame(self.conf_frame, bg="#2a1515")
@@ -831,11 +782,11 @@ class HmanClippyWidget:
             cursor="hand2",
         ).pack(side="left")
 
-        # Command Entry Row
-        cmd_row = tk.Frame(b_inner, bg=self.BG)
-        cmd_row.pack(fill="x", pady=(2, 6))
+        # Command Input + Run + Speak + STOP (all in one crisp panel)
+        self.cmd_row = tk.Frame(self.body_frame, bg=self.BG)
+        self.cmd_row.pack(fill="x", pady=(0, 6))
         self.cmd_entry = tk.Entry(
-            cmd_row,
+            self.cmd_row,
             bg=self.SURFACE,
             fg=self.TEXT,
             insertbackground=self.CYAN,
@@ -845,7 +796,7 @@ class HmanClippyWidget:
         self.cmd_entry.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 5))
         self.cmd_entry.bind("<Return>", lambda _e: self._handle_submit_cmd())
         tk.Button(
-            cmd_row,
+            self.cmd_row,
             text="Run",
             command=self._handle_submit_cmd,
             bg="#2563eb",
@@ -854,14 +805,48 @@ class HmanClippyWidget:
             activeforeground="#ffffff",
             relief="flat",
             bd=0,
-            padx=10,
+            padx=9,
             pady=3,
             font=("Segoe UI", 8, "bold"),
             cursor="hand2",
-        ).pack(side="right")
+        ).pack(side="left", padx=(0, 4))
 
-        # Compact Footer Strip (Gates + Brain + Overlay + Quit)
-        foot = tk.Frame(b_inner, bg=self.BG)
+        self.mic_btn = tk.Button(
+            self.cmd_row,
+            text="Speak",
+            command=self._toggle_voice,
+            bg=self.SURFACE,
+            fg=self.TEXT,
+            activebackground="#1e293b",
+            activeforeground=self.TEXT,
+            relief="flat",
+            bd=0,
+            padx=8,
+            pady=3,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+        )
+        self.mic_btn.pack(side="left", padx=(0, 4))
+
+        self.stop_btn = tk.Button(
+            self.cmd_row,
+            text="STOP",
+            command=self._handle_stop,
+            bg="#991b1b",
+            fg="#ffffff",
+            activebackground=self.RED,
+            activeforeground="#ffffff",
+            relief="flat",
+            bd=0,
+            padx=8,
+            pady=3,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+        )
+        self.stop_btn.pack(side="left")
+
+        # Compact Footer Strip (Gates + Dbg + Brain + Overlay + Quit)
+        foot = tk.Frame(self.body_frame, bg=self.BG)
         foot.pack(fill="x")
         self.gates_lbl = tk.Label(
             foot,
@@ -937,8 +922,8 @@ class HmanClippyWidget:
         )
         self.debug_btn.pack(side="right", padx=(0, 4))
 
-        # Collapsible Live Debug Drawer (hidden by default; click Dbg to open)
-        self.debug_frame = tk.Frame(b_inner, bg="#070d1a", padx=6, pady=6)
+        # Collapsible Live Debug Drawer (inside the same unified card!)
+        self.debug_frame = tk.Frame(self.body_frame, bg="#070d1a", padx=6, pady=6)
         dbg_bar = tk.Frame(self.debug_frame, bg="#070d1a")
         dbg_bar.pack(fill="x", pady=(0, 4))
         for lbl, cmd in (
@@ -981,8 +966,7 @@ class HmanClippyWidget:
         self.debug_text.configure(state="disabled")
 
         self._apply_win32_style(self.root)
-        self._apply_win32_style(self.bubble)
-        self._position_bubble()
+        self._relayout_window()
 
         self.root.after(40, self._tick)
         self.root.protocol("WM_DELETE_WINDOW", self._quit)
@@ -992,10 +976,10 @@ class HmanClippyWidget:
             self.mic.stop()
             self.client.close()
 
-    # ── Drag & Placement ────────────────────────────────────────────
+    # ── Single-Window Drag & Bottom-Right Anchored Layout ───────────
 
     def _on_drag_start(self, ev: Any) -> None:
-        self._drag_origin = (ev.x_root, ev.y_root, self._dock_x, self._dock_y)
+        self._drag_origin = (ev.x_root, ev.y_root, self._win_x, self._win_y)
         self._dragging = False
 
     def _on_drag_motion(self, ev: Any) -> None:
@@ -1006,14 +990,11 @@ class HmanClippyWidget:
         dy = ev.y_root - sy
         if abs(dx) > 4 or abs(dy) > 4:
             self._dragging = True
-        self._dock_x = ox + dx
-        self._dock_y = oy + dy
-        self.root.geometry(format_tk_geometry(self.DOCK_W, self.DOCK_H, self._dock_x, self._dock_y))
-        badge_txt, badge_fg = format_latency_badge(st)
-        self.lat_lbl.configure(text=badge_txt, fg=badge_fg)
-
-        if self._expanded:
-            self._position_bubble()
+        self._win_x = ox + dx
+        self._win_y = oy + dy
+        self._anchor_right = self._win_x + self._win_w
+        self._anchor_bottom = self._win_y + self._win_h
+        self.root.geometry(format_tk_geometry(self._win_w, self._win_h, self._win_x, self._win_y))
 
     def _on_drag_end(self, _ev: Any) -> None:
         self._drag_origin = None
@@ -1035,18 +1016,24 @@ class HmanClippyWidget:
         else:
             self._toggle_bubble()
 
-    def _position_bubble(self) -> None:
-        self.bubble.update_idletasks()
-        bh = max(92, self.bubble.winfo_reqheight())
-        bw = self.DEBUG_BUBBLE_W if self._debug_open else self.BUBBLE_W
-        bx = self._dock_x + self.DOCK_W - bw
-        by = self._dock_y - bh - 8
-        mon = self._topology.monitor_at(self._dock_x, self._dock_y) or self._topology.primary_monitor()
-        if bx < mon.work_area.left + 8:
-            bx = mon.work_area.left + 8
-        if by < mon.work_area.top + 8:
-            by = self._dock_y + self.DOCK_H + 8
-        self.bubble.geometry(format_tk_geometry(bw, bh, bx, by))
+    def _relayout_window(self) -> None:
+        """Resize & anchor the single floating window smoothly around its bottom-right anchor."""
+        if not self._expanded:
+            w = self.MINI_SIZE
+            h = self.MINI_SIZE
+        else:
+            w = self.DEBUG_W if self._debug_open else self.EXPANDED_W
+            self.root.update_idletasks()
+            h = max(136, self.card_inner.winfo_reqheight() + 2)
+        mon = (
+            self._topology.monitor_at(self._anchor_right - 16, self._anchor_bottom - 16)
+            or self._topology.primary_monitor()
+        )
+        wa = mon.work_area
+        x = max(wa.left + 8, min(wa.right - w - 8, self._anchor_right - w))
+        y = max(wa.top + 8, min(wa.bottom - h - 8, self._anchor_bottom - h))
+        self._win_w, self._win_h, self._win_x, self._win_y = w, h, x, y
+        self.root.geometry(format_tk_geometry(w, h, x, y))
 
     def _toggle_debug(self) -> None:
         self._debug_open = not self._debug_open
@@ -1061,7 +1048,7 @@ class HmanClippyWidget:
             if self.debug_frame.winfo_ismapped():
                 self.debug_frame.pack_forget()
         if self._expanded:
-            self._position_bubble()
+            self._relayout_window()
 
     def _append_debug_note(self, line: str) -> None:
         ts = time.strftime("%H:%M:%S")
@@ -1173,11 +1160,14 @@ class HmanClippyWidget:
     def _toggle_bubble(self) -> None:
         self._expanded = not self._expanded
         if self._expanded:
-            self.bubble.deiconify()
-            self._position_bubble()
+            self.hdr_right.pack(side="left", fill="both", expand=True, padx=(8, 0))
+            self.body_frame.pack(fill="both", expand=True, pady=(6, 0))
+            self._relayout_window()
             self.cmd_entry.focus_set()
         else:
-            self.bubble.withdraw()
+            self.body_frame.pack_forget()
+            self.hdr_right.pack_forget()
+            self._relayout_window()
 
     # ── Companion Orb Rendering (Clippy Expressive Avatar) ──────────
 
@@ -1434,18 +1424,18 @@ class HmanClippyWidget:
         # Show/hide Gate 5 unlock row cleanly
         need_g5 = g5_enrolled and not g5_armed
         if need_g5 and not self.g5_frame.winfo_ismapped():
-            self.g5_frame.pack(fill="x", pady=(0, 6), before=self.cmd_entry.master)
+            self.g5_frame.pack(fill="x", pady=(0, 6), before=self.cmd_row)
         elif not need_g5 and self.g5_frame.winfo_ismapped():
             self.g5_frame.pack_forget()
 
-        # Show/hide consequential confirmation card (auto-expands bubble when needed!)
+        # Show/hide consequential confirmation card (auto-expands from minimized face when needed!)
         pending = st.get("pending_confirmations") or []
         if pending:
             top_c = pending[0]
             self._pending_conf_id = str(top_c.get("confirmation_id") or "")
             self.conf_lbl.configure(text=f"Approve? {top_c.get('reason', 'Consequential action')}")
             if not self.conf_frame.winfo_ismapped():
-                self.conf_frame.pack(fill="x", pady=(0, 6), before=self.cmd_entry.master)
+                self.conf_frame.pack(fill="x", pady=(0, 6), before=self.cmd_row)
             if not self._expanded:
                 self._toggle_bubble()
         else:
@@ -1457,7 +1447,7 @@ class HmanClippyWidget:
         self.lat_lbl.configure(text=badge_txt, fg=badge_fg)
 
         if self._expanded:
-            self._position_bubble()
+            self._relayout_window()
 
     def _tick(self) -> None:
         if self._closing:
@@ -1545,10 +1535,6 @@ class HmanClippyWidget:
     def _quit(self) -> None:
         self._closing = True
         self.mic.stop()
-        try:
-            self.bubble.destroy()
-        except Exception:
-            pass
         try:
             self.root.destroy()
         except Exception:
