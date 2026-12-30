@@ -112,6 +112,14 @@ def next_primary_armed_mode(current_mode: str) -> str:
 
 BRAIN_PRESETS: tuple[dict[str, Any], ...] = (
     {
+        "id": "local_26b",
+        "label": "Local 26B",
+        "provider": "local_ollama",
+        "model": "gemma4:26b",
+        "allow_cloud": False,
+        "priority_tier": False,
+    },
+    {
         "id": "gemini_35",
         "label": "Gemini 3.5 CU",
         "provider": "gemini_direct",
@@ -137,7 +145,7 @@ BRAIN_PRESETS: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "local",
-        "label": "Local Gemma",
+        "label": "Local E4B",
         "provider": "local_ollama",
         "model": "gemma4:latest",
         "allow_cloud": False,
@@ -147,25 +155,25 @@ BRAIN_PRESETS: tuple[dict[str, Any], ...] = (
 
 
 def next_brain_preset(provider: str, model: str) -> dict[str, Any]:
-    """Cycle cleanly through Gemini 3.5 CU -> Gemini 3.1 <1s -> Helium -> Local."""
+    """Cycle cleanly through Local 26B -> Gemini 3.5 CU -> Gemini 3.1 <1s -> Helium -> Local E4B."""
     cur_p = (provider or "").lower()
     cur_m = (model or "").lower()
-    if cur_p == "local_ollama":
-        return BRAIN_PRESETS[0]  # Jump straight to Gemini 3.5 CU on first click!
     for idx, preset in enumerate(BRAIN_PRESETS):
         if preset["provider"] == cur_p and preset["model"].lower() == cur_m:
             return BRAIN_PRESETS[(idx + 1) % len(BRAIN_PRESETS)]
+    if cur_p == "local_ollama":
+        return BRAIN_PRESETS[1]  # Jump straight to Gemini 3.5 CU from unknown local model
     return BRAIN_PRESETS[0]
 
 
 def format_brain_label(provider: str, model: str) -> str:
     cur_p = (provider or "").lower()
     cur_m = (model or "").lower()
-    if cur_p == "local_ollama":
-        return "Local"
     for preset in BRAIN_PRESETS:
         if preset["provider"] == cur_p and preset["model"].lower() == cur_m:
             return str(preset["label"])
+    if cur_p == "local_ollama":
+        return f"Local ({model.split(':', 1)[-1]})" if ":" in model else "Local"
     return model or provider or "Local"
 
 

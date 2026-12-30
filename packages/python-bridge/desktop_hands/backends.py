@@ -753,7 +753,7 @@ def prewarm_ollama_model_async(base_url: str, model: str, *, force: bool = False
                     "stream": False,
                     "think": False,
                     "keep_alive": "60m",
-                    "options": {"temperature": 0.0, "num_predict": 1},
+                    "options": {"temperature": 0.0, "num_predict": 1, "num_ctx": 4096},
                     "messages": [
                         {"role": "system", "content": _VISION_SYSTEM_PROMPT},
                         {"role": "user", "content": "GOAL: warmup\nACTIVE MONITOR: DISPLAY1\nRECENT STEPS: (warmup)"},
@@ -799,8 +799,18 @@ def detect_ollama_vision_models(
                 for tag in ("gemma4", "gemma-4", "qwen3.6", "qwen2.5vl", "qwen2-vl", "llava", "llama3.2-vision", "minicpm-v", "vl")
             )
         ]
-        # Prefer gemma4 first for speed on RTX 4090 (<1s)
-        preferred_vision.sort(key=lambda s: (0 if "gemma4" in s.lower() else 1, s))
+        # Prefer gemma4:26b (26B MoE, 4B active — fits 4090 24 GB VRAM) then qwen3-vl then other gemma4
+        def _rank(name: str) -> tuple[int, str]:
+            low = name.lower()
+            if "gemma4:26b" in low or "gemma-4-26b" in low:
+                return (0, low)
+            if "qwen3-vl" in low:
+                return (1, low)
+            if "gemma4" in low or "gemma-4" in low:
+                return (2, low)
+            return (3, low)
+
+        preferred_vision.sort(key=_rank)
         with _OLLAMA_CACHE_LOCK:
             _OLLAMA_MODELS_CACHE[root] = (now, list(preferred_vision))
         return preferred_vision
@@ -1830,7 +1840,7 @@ class VisionActionBackendClient:
                     "stream": False,
                     "think": False,
                     "keep_alive": "60m",
-                    "options": {"temperature": 0.0, "num_predict": 140},
+                    "options": {"temperature": 0.0, "num_predict": 140, "num_ctx": 4096},
                     "messages": [
                         {"role": "system", "content": _VISION_SYSTEM_PROMPT},
                         {"role": "user", "content": user_prompt, "images": [b64]},

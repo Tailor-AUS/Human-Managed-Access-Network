@@ -1204,7 +1204,7 @@ class DesktopAgentRunner:
                     with self._lock:
                         self._pending_call_results = call_results_this_turn
 
-                settle_s = 0.22
+                settle_s = 0.10
                 launched_app_action = next(
                     (p.action for p in proposals if p.action is not None and p.action.kind == ActionKind.LAUNCH_APP),
                     None,
