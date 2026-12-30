@@ -1643,8 +1643,8 @@ _SVG_ARTIST_SYSTEM_PROMPT: str = (
     'then output ONLY a single compact <svg viewBox="0 0 100 100" stroke="black" fill="none">...</svg> '
     "(NO markdown fences, NO XML comments, NO explanation, NO fill/stroke attributes on child tags).\n"
     "Rules:\n"
-    "- Compose 8-15 separate recognizable geometric parts (<circle>, <ellipse>, <polygon>, <rect>, <line>, <path>) centered inside 10..90.\n"
-    "- Always include clear recognizable anatomical/structural details (head, ears, eyes, nose, mouth, whiskers, body, arms, legs, tail, roof, door, windows) cleanly connected together.\n"
+    "- Draw ONLY features that genuinely belong to the requested subject (e.g. NEVER add whiskers or a giant nose to a plain smiley face; DO add ears/whiskers/tail for a cat, limbs/torso for a person, roof/door/windows for a house).\n"
+    "- Use 5-14 clean, properly proportioned geometric elements (<circle>, <ellipse>, <polygon>, <rect>, <line>, <path>) centered inside 12..88 so parts connect cleanly.\n"
     "- Never draw a single empty silhouette or repeat identical circles in a row."
 )
 

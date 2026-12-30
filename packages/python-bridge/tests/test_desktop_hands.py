@@ -852,6 +852,27 @@ def test_svg_artist_parser_and_draw_subject_translation():
     assert len(rec_strokes) == 2
 
 
+def test_explorer_delete_key_requires_confirmation_regardless_of_intent():
+    """Verify Delete/Del key presses on explorer.exe always require confirmation, while Paint allows clear."""
+    from desktop_hands.actions import ActionKind, DesktopAction
+    from desktop_hands.policy import ForegroundContext, PolicyVerdict, SafetyPolicyEngine
+
+    engine = SafetyPolicyEngine()
+    explorer_fg = ForegroundContext(hwnd=1, pid=1, process_name="explorer.exe", window_title="Program Manager")
+    paint_fg = ForegroundContext(hwnd=2, pid=2, process_name="mspaint.exe", window_title="Untitled - Paint")
+
+    del_act = DesktopAction(kind=ActionKind.KEY_PRESS, key="delete", intent="Clear canvas")
+    dec_exp = engine.evaluate(del_act, explorer_fg)
+    assert dec_exp.verdict == PolicyVerdict.REQUIRE_CONFIRMATION
+    assert "explorer.exe" in dec_exp.reason
+
+    ctrl_d_act = DesktopAction(kind=ActionKind.HOTKEY, keys=["ctrl", "d"], intent="Clear selection")
+    assert engine.evaluate(ctrl_d_act, explorer_fg).verdict == PolicyVerdict.REQUIRE_CONFIRMATION
+
+    assert engine.evaluate(del_act, paint_fg).verdict == PolicyVerdict.ALLOW
+
+
+
 
 
 

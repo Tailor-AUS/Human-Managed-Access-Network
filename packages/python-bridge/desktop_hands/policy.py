@@ -231,6 +231,16 @@ class SafetyPolicyEngine:
             norm_keys = {k.strip().lower() for k in action.keys}
             if {"shift", "delete"}.issubset(norm_keys) or {"shift", "del"}.issubset(norm_keys):
                 return "Permanent file delete shortcut (Shift+Delete) requires confirmation."
+            if proc_lower == "explorer.exe" and (
+                "delete" in norm_keys
+                or "del" in norm_keys
+                or {"ctrl", "d"}.issubset(norm_keys)
+                or {"control", "d"}.issubset(norm_keys)
+            ):
+                return (
+                    "File delete shortcut on Windows Explorer / Desktop ('explorer.exe') "
+                    "requires explicit confirmation."
+                )
             if {"win", "r"}.issubset(norm_keys) or {"lwin", "r"}.issubset(norm_keys):
                 return "Run dialog shortcut (Win+R) requires confirmation."
             if {"ctrl", "enter"}.issubset(norm_keys) or {"control", "enter"}.issubset(norm_keys):
@@ -239,6 +249,16 @@ class SafetyPolicyEngine:
                         f"Send shortcut (Ctrl+Enter) in messaging/mail app '{fg.process_name}' "
                         "requires confirmation."
                     )
+
+        # Pressing Delete/Del on Windows Explorer / Desktop can delete selected files or icons.
+        if action.kind in (ActionKind.KEY_PRESS, ActionKind.KEY_DOWN) and (
+            action.key or ""
+        ).strip().lower() in ("delete", "del"):
+            if proc_lower == "explorer.exe":
+                return (
+                    "Delete key press on Windows Explorer / Desktop ('explorer.exe') "
+                    "requires explicit confirmation."
+                )
 
         # Pressing Enter directly in mail/chat or explicit submit intent.
         if action.is_submit_like:
