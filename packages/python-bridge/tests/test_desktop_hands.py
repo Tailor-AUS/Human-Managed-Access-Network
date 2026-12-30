@@ -431,8 +431,12 @@ def test_ai_brain_tool_launch_app_executes_without_approval_in_armed_guarded(iso
     assert launched == []
     assert seen_installed_apps and "Bambu Studio" in seen_installed_apps[0]
 
-    # 2. In armed_guarded, AI brain launches Bambu Studio directly with ZERO confirmation prompts!
+    # 2. Switching to armed_guarded must NOT replay the prior dry_run preview (Gate 1: deliberate intent)
     svc.set_mode({"armed_mode": "armed_guarded"})
+    assert svc.agent.get_status()["state"] == "idle"
+    assert launched == []
+
+    # 3. Explicit new command in armed_guarded launches Bambu Studio directly with ZERO confirmation prompts!
     svc.run_agent_task({"goal": "open bambu lab", "source_modality": "voice"})
     for _ in range(80):
         if svc.agent.get_status()["state"] != "running":

@@ -1000,6 +1000,9 @@ class DesktopHandsService:
             self.audit.append("cloud_escalation_toggled", gate=2, details={"allow_cloud_escalation": allow})
         if bool(params.get("resume_active_task", False)) and self.armed_mode != "dry_run":
             self.agent.resume_task()
+        elif self.armed_mode != "dry_run" and self.agent.get_status().get("state") == "dry_run_preview":
+            # Switching from Dry Run to Armed without explicit resume clears the stale preview instead of replaying it
+            self.agent.stop(reason="Ready (armed)", mark_task_interrupted=False)
         return {
             "armed_mode": self.armed_mode,
             "allow_cloud_escalation": self.config.models.allow_cloud_escalation,

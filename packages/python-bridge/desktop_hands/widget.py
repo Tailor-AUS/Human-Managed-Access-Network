@@ -1244,12 +1244,11 @@ class HmanClippyWidget:
     def _toggle_armed_mode(self) -> None:
         cur = str((self._state or {}).get("armed_mode") or "dry_run")
         target = next_primary_armed_mode(cur)
-        agent_st = str(((self._state or {}).get("agent") or {}).get("state") or "")
-        should_resume = target == "armed_guarded" and agent_st == "dry_run_preview"
 
         def _work() -> None:
             try:
-                res = self.client.set_mode(armed_mode=target, resume_active_task=should_resume)
+                # Never auto-execute a prior dry-run preview when arming (Gate 1: deliberate intent only).
+                res = self.client.set_mode(armed_mode=target, resume_active_task=False)
                 self._ui_queue.put(("state", res.get("state")))
                 lbl = "Armed (zero routine approvals)" if target == "armed_guarded" else "Dry Run (preview only)"
                 self._ui_queue.put(("notice", lbl))
