@@ -380,33 +380,13 @@ _BLOCKED_LAUNCH_NAME_TOKENS: tuple[str, ...] = (
 _START_MENU_CACHE_LOCK = threading.Lock()
 _START_MENU_CACHE_TS: float = 0.0
 _START_MENU_CACHE: dict[str, dict[str, Any]] = {}
+_START_MENU_NAMES_CACHE: list[str] = []
+_START_MENU_REFRESHING: bool = False
 _START_MENU_CACHE_TTL_S: float = 300.0
 
 
-def _is_blocked_launch_target(name: str, exe_path: Path | str) -> bool:
-    """Return True if an app name or binary violates safe-launch boundaries."""
-    low_name = (name or "").strip().lower()
-    low_path = str(exe_path or "").strip().lower()
-    exe_name = Path(low_path).name if low_path else ""
-    if exe_name in _BLOCKED_LAUNCH_EXE_NAMES:
-        return True
-    if any(tok in low_name for tok in _BLOCKED_LAUNCH_NAME_TOKENS):
-        return True
-    if any(tok in exe_name for tok in ("uninstall", "unins", "setup", "bitdefender", "powershell", "regedit")):
-        return True
-    if any(tok in low_path for tok in ("\\bitdefender\\", "\\windows defender\\")):
-        return True
-    return False
-
-
-def discover_start_menu_apps(*, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
-    """Read-only cached index of benign installed Windows Start Menu .lnk desktop apps."""
-    global _START_MENU_CACHE_TS, _START_MENU_CACHE
-    now = time.monotonic()
-    with _START_MENU_CACHE_LOCK:
-        if not force_refresh and _START_MENU_CACHE and (now - _START_MENU_CACHE_TS) < _START_MENU_CACHE_TTL_S:
-            return dict(_START_MENU_CACHE)
-
+def _refresh_start_menu_apps_sync() -> dict[str, dict[str, Any]]:
+    global _START_MENU_CACHE_TS, _START_MENU_CACHE, _START_MENU_NAMES_CACHE, _START_MENU_REFRESHING
     discovered: dict[str, dict[str, Any]] = {}
     roots = [
         Path(os.path.expandvars(r"%ProgramData%\Microsoft\Windows\Start Menu\Programs")),
@@ -459,25 +439,78 @@ def discover_start_menu_apps(*, force_refresh: bool = False) -> dict[str, dict[s
             except Exception:
                 pass
 
+    seen: dict[str, str] = {}
+    for spec in SAFE_LAUNCH_APPS.values():
+        disp = str(spec["display"])
+        if any(
+            Path(os.path.expandvars(c)).is_file() for c in spec.get("exe_candidates", ())
+        ) or any(shutil.which(w) for w in spec.get("which_names", ())):
+            seen[disp.lower()] = disp
+    for entry in discovered.values():
+        disp = str(entry["display"])
+        seen.setdefault(disp.lower(), disp)
+    sorted_names = sorted(seen.values(), key=str.lower)
+
     with _START_MENU_CACHE_LOCK:
         _START_MENU_CACHE = discovered
+        _START_MENU_NAMES_CACHE = sorted_names
         _START_MENU_CACHE_TS = time.monotonic()
+        _START_MENU_REFRESHING = False
     return dict(discovered)
+
+
+def prewarm_start_menu_apps_async() -> None:
+    """Populate the safe Start Menu app index on a background thread (avoids 470ms Step 1 stall)."""
+    global _START_MENU_REFRESHING
+    with _START_MENU_CACHE_LOCK:
+        if _START_MENU_REFRESHING:
+            return
+        _START_MENU_REFRESHING = True
+    threading.Thread(
+        target=_refresh_start_menu_apps_sync,
+        name="visor-start-menu-prewarm",
+        daemon=True,
+    ).start()
+
+
+def _is_blocked_launch_target(name: str, exe_path: Path | str) -> bool:
+    """Return True if an app name or binary violates safe-launch boundaries."""
+    low_name = (name or "").strip().lower()
+    low_path = str(exe_path or "").strip().lower()
+    exe_name = Path(low_path).name if low_path else ""
+    if exe_name in _BLOCKED_LAUNCH_EXE_NAMES:
+        return True
+    if any(tok in low_name for tok in _BLOCKED_LAUNCH_NAME_TOKENS):
+        return True
+    if any(tok in exe_name for tok in ("uninstall", "unins", "setup", "bitdefender", "powershell", "regedit")):
+        return True
+    if any(tok in low_path for tok in ("\\bitdefender\\", "\\windows defender\\")):
+        return True
+    return False
+
+
+def discover_start_menu_apps(*, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
+    """Read-only cached index of benign installed Windows Start Menu .lnk desktop apps."""
+    now = time.monotonic()
+    with _START_MENU_CACHE_LOCK:
+        if not force_refresh and _START_MENU_CACHE:
+            if (now - _START_MENU_CACHE_TS) >= _START_MENU_CACHE_TTL_S:
+                # Stale-while-revalidate: never block the live agent hot path for 470ms
+                prewarm_start_menu_apps_async()
+            return dict(_START_MENU_CACHE)
+    return _refresh_start_menu_apps_sync()
 
 
 def list_safe_installed_app_names(limit: int = 60) -> list[str]:
     """Return sorted display names of benign installed Windows apps for AI reasoning context."""
-    seen: dict[str, str] = {}
-    for spec in SAFE_LAUNCH_APPS.values():
-        disp = str(spec["display"])
-        if resolve_safe_app_executable(disp.lower()) is not None or any(
-            Path(os.path.expandvars(c)).is_file() for c in spec.get("exe_candidates", ())
-        ):
-            seen[disp.lower()] = disp
-    for entry in discover_start_menu_apps().values():
-        disp = str(entry["display"])
-        seen.setdefault(disp.lower(), disp)
-    return sorted(seen.values(), key=str.lower)[: max(1, int(limit))]
+    with _START_MENU_CACHE_LOCK:
+        if _START_MENU_NAMES_CACHE:
+            if (time.monotonic() - _START_MENU_CACHE_TS) >= _START_MENU_CACHE_TTL_S:
+                prewarm_start_menu_apps_async()
+            return list(_START_MENU_NAMES_CACHE[: max(1, int(limit))])
+    discover_start_menu_apps()
+    with _START_MENU_CACHE_LOCK:
+        return list(_START_MENU_NAMES_CACHE[: max(1, int(limit))])
 
 
 def resolve_safe_app_spec(app_key: str) -> dict[str, Any] | None:
@@ -959,6 +992,166 @@ def _button_flags(button: MouseButton) -> tuple[int, int, int]:
     raise ValueError(f"Unsupported mouse button: {button}")
 
 
+def rasterize_draw_shapes(
+    shapes: list[Any],
+    monitor: Any,
+    *,
+    canvas_box: tuple[int, int, int, int] | None = None,
+) -> list[list[tuple[int, int]]]:
+    """Rasterize compact geometric shapes into physical monitor pixel strokes.
+
+    Supports both array tuples (`["circle", cx, cy, r]`, `["oval", cx, cy, rx, ry]`,
+    `["arc", cx, cy, r, start_deg, end_deg]`, `["rect", x1, y1, x2, y2]`,
+    `["line", x1, y1, x2, y2]`, `["poly", x1, y1, x2, y2, ...]`) and dict objects.
+    When `canvas_box` is provided and shape coords fit within 0..100, maps into a
+    centered true-aspect pixel square inside `canvas_box` so circles stay round on
+    ultrawide monitors and strokes stay strictly inside the target canvas.
+    """
+    parsed_items: list[tuple[str, list[float]]] = []
+    max_coord = 0.0
+    for item in shapes[:20]:
+        kind = ""
+        vals: list[float] = []
+        if isinstance(item, (list, tuple)) and len(item) >= 3:
+            kind = str(item[0]).strip().lower()
+            try:
+                vals = [float(v) for v in item[1:]]
+            except Exception:
+                continue
+        elif isinstance(item, dict):
+            kind = str(item.get("type") or item.get("shape") or "").strip().lower()
+            try:
+                if kind == "circle":
+                    vals = [float(item["cx"]), float(item["cy"]), float(item["r"])]
+                elif kind == "oval":
+                    vals = [
+                        float(item["cx"]),
+                        float(item["cy"]),
+                        float(item.get("rx", item.get("r", 20))),
+                        float(item.get("ry", item.get("r", 20))),
+                    ]
+                elif kind == "arc":
+                    vals = [
+                        float(item["cx"]),
+                        float(item["cy"]),
+                        float(item["r"]),
+                        float(item.get("start_deg", 20)),
+                        float(item.get("end_deg", 160)),
+                    ]
+                elif kind in ("rect", "line"):
+                    vals = [float(item["x1"]), float(item["y1"]), float(item["x2"]), float(item["y2"])]
+                elif kind == "poly" and isinstance(item.get("points"), list):
+                    for pt in item["points"]:
+                        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                            vals.extend([float(pt[0]), float(pt[1])])
+            except Exception:
+                continue
+        if not kind or not vals:
+            continue
+        # Track spatial coordinates (exclude arc angles at indices 3, 4)
+        coord_slice = vals[:3] if kind == "arc" else vals
+        if coord_slice:
+            max_coord = max(max_coord, max(abs(v) for v in coord_slice))
+        parsed_items.append((kind, vals))
+
+    if not parsed_items:
+        return []
+
+    use_viewbox = canvas_box is not None and max_coord <= 100.5
+    if canvas_box is not None:
+        bx1, by1 = normalized_to_monitor_px(monitor, canvas_box[0], canvas_box[1])
+        bx2, by2 = normalized_to_monitor_px(monitor, canvas_box[2], canvas_box[3])
+        if bx2 < bx1:
+            bx1, bx2 = bx2, bx1
+        if by2 < by1:
+            by1, by2 = by2, by1
+    else:
+        bx1, by1 = monitor.bounds.left, monitor.bounds.top
+        bx2, by2 = monitor.bounds.right - 1, monitor.bounds.bottom - 1
+
+    bw = max(16.0, float(bx2 - bx1))
+    bh = max(16.0, float(by2 - by1))
+    side = min(bw, bh) * 0.92
+    ox = (bx1 + bx2) / 2.0 - side / 2.0
+    oy = (by1 + by2) / 2.0 - side / 2.0
+
+    def _clamp_px(px: int, py: int) -> tuple[int, int]:
+        return (
+            max(bx1, min(bx2, int(px))),
+            max(by1, min(by2, int(py))),
+        )
+
+    def _map_pt(u: float, v: float) -> tuple[int, int]:
+        if use_viewbox:
+            px = round(ox + (max(0.0, min(100.0, u)) / 100.0) * side)
+            py = round(oy + (max(0.0, min(100.0, v)) / 100.0) * side)
+            return _clamp_px(px, py)
+        px, py = normalized_to_monitor_px(monitor, max(0.0, min(999.0, u)), max(0.0, min(999.0, v)))
+        return _clamp_px(px, py)
+
+    aspect = monitor.bounds.height / float(max(1, monitor.bounds.width))
+    strokes: list[list[tuple[int, int]]] = []
+    for kind, v in parsed_items:
+        if kind == "circle" and len(v) >= 3:
+            cx, cy, r = v[0], v[1], max(1.0, v[2])
+            rx = r if use_viewbox else (r * aspect)
+            ry = r
+            steps = 28 if r >= 12 else 14
+            strokes.append(
+                [
+                    _map_pt(
+                        cx + rx * math.cos(2.0 * math.pi * i / steps),
+                        cy + ry * math.sin(2.0 * math.pi * i / steps),
+                    )
+                    for i in range(steps + 1)
+                ]
+            )
+        elif kind == "oval" and len(v) >= 4:
+            cx, cy, rx, ry = v[0], v[1], max(1.0, v[2]), max(1.0, v[3])
+            steps = 28
+            strokes.append(
+                [
+                    _map_pt(
+                        cx + rx * math.cos(2.0 * math.pi * i / steps),
+                        cy + ry * math.sin(2.0 * math.pi * i / steps),
+                    )
+                    for i in range(steps + 1)
+                ]
+            )
+        elif kind == "arc" and len(v) >= 5:
+            cx, cy, r, a0, a1 = v[0], v[1], max(1.0, v[2]), v[3], v[4]
+            rx = r if use_viewbox else (r * aspect)
+            ry = r
+            steps = 18
+            strokes.append(
+                [
+                    _map_pt(
+                        cx + rx * math.cos(math.radians(a0 + (a1 - a0) * i / steps)),
+                        cy + ry * math.sin(math.radians(a0 + (a1 - a0) * i / steps)),
+                    )
+                    for i in range(steps + 1)
+                ]
+            )
+        elif kind == "rect" and len(v) >= 4:
+            rx1, ry1, rx2, ry2 = v[0], v[1], v[2], v[3]
+            strokes.append(
+                [
+                    _map_pt(rx1, ry1),
+                    _map_pt(rx2, ry1),
+                    _map_pt(rx2, ry2),
+                    _map_pt(rx1, ry2),
+                    _map_pt(rx1, ry1),
+                ]
+            )
+        elif kind == "line" and len(v) >= 4:
+            strokes.append([_map_pt(v[0], v[1]), _map_pt(v[2], v[3])])
+        elif kind == "poly" and len(v) >= 4:
+            pts = [_map_pt(v[i], v[i + 1]) for i in range(0, len(v) - 1, 2)]
+            if pts:
+                strokes.append(pts)
+    return strokes
+
+
 class Win32InputExecutor:
     """Executes discrete DesktopActions via documented Win32 SendInput with conflict guard."""
 
@@ -1150,6 +1343,85 @@ class Win32InputExecutor:
                     interrupted=True,
                     elapsed_ms=round((time.perf_counter_ns() - t0) / 1_000_000.0, 3),
                     detail="Drag interrupted mid-flight by user/stop; button released cleanly.",
+                    target_px=target_px,
+                    released_holds=tuple(f"{r.kind}:{r.target}" for r in released),
+                )
+        elif kind == ActionKind.DRAW_PATH:
+            mon = _resolve_monitor_safe(topology, action.monitor_id)
+            px_strokes: list[list[tuple[int, int]]] = []
+            if action.shapes:
+                px_strokes.extend(
+                    rasterize_draw_shapes(action.shapes, mon, canvas_box=action.canvas_box)
+                )
+            for raw_stroke in action.strokes[:16]:
+                pts = [
+                    normalized_to_monitor_px(
+                        mon,
+                        max(0, min(999, int(p[0]))),
+                        max(0, min(999, int(p[1]))),
+                    )
+                    for p in raw_stroke[:64]
+                    if len(p) >= 2
+                ]
+                if pts:
+                    px_strokes.append(pts)
+            if not px_strokes:
+                raise ValueError("draw_path requires non-empty strokes or shapes")
+            down_f, up_f, data = _button_flags(action.button)
+            interrupted_mid_draw = False
+            sent_total = 0
+            for pts in px_strokes[:24]:
+                if not pts:
+                    continue
+                if abort_event is not None and abort_event.is_set():
+                    interrupted_mid_draw = True
+                    break
+                if check_conflict:
+                    conflict, _ = self.detect_physical_mouse_conflict()
+                    if conflict:
+                        interrupted_mid_draw = True
+                        break
+                self._move_abs(topology, pts[0])
+                time.sleep(0.008)
+                self.ledger.record_mouse_down(action.button)
+                try:
+                    sent_total += _send_inputs([_mouse_input(0, 0, down_f, data)])
+                    if len(pts) == 1:
+                        time.sleep(0.012)
+                    for idx in range(len(pts) - 1):
+                        p0 = pts[idx]
+                        p1 = pts[idx + 1]
+                        seg_dist = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+                        substeps = max(1, min(12, int(round(seg_dist / 22.0))))
+                        for s_i in range(1, substeps + 1):
+                            if abort_event is not None and abort_event.is_set():
+                                interrupted_mid_draw = True
+                                break
+                            if check_conflict:
+                                conflict, _ = self.detect_physical_mouse_conflict()
+                                if conflict:
+                                    interrupted_mid_draw = True
+                                    break
+                            ix = round(p0[0] + (p1[0] - p0[0]) * (s_i / substeps))
+                            iy = round(p0[1] + (p1[1] - p0[1]) * (s_i / substeps))
+                            self._move_abs(topology, (ix, iy))
+                            time.sleep(0.002)
+                        if interrupted_mid_draw:
+                            break
+                finally:
+                    _send_inputs([_mouse_input(0, 0, up_f, data)])
+                    self.ledger.record_mouse_up(action.button)
+                if interrupted_mid_draw:
+                    break
+                time.sleep(0.010)
+            sent_count = sent_total
+            if interrupted_mid_draw:
+                released = self.release_all_holds(dry_run=False)
+                return ExecutionResult(
+                    executed=False,
+                    interrupted=True,
+                    elapsed_ms=round((time.perf_counter_ns() - t0) / 1_000_000.0, 3),
+                    detail="Drawing interrupted mid-stroke by user/stop; button released cleanly.",
                     target_px=target_px,
                     released_holds=tuple(f"{r.kind}:{r.target}" for r in released),
                 )

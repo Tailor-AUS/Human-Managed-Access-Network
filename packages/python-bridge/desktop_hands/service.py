@@ -49,7 +49,11 @@ from desktop_hands.coordinates import (
     query_cursor_physical_pos,
     query_live_topology,
 )
-from desktop_hands.executor import Win32InputExecutor, _resolve_monitor_safe
+from desktop_hands.executor import (
+    Win32InputExecutor,
+    _resolve_monitor_safe,
+    prewarm_start_menu_apps_async,
+)
 from desktop_hands.interrupt import PhysicalInputMonitor
 from desktop_hands.live_voice import GeminiLiveVoiceSession
 from desktop_hands.observation import (
@@ -165,6 +169,7 @@ class DesktopHandsService:
         if prewarm_ocr:
             self.ocr_worker.prewarm_async()
             self.voice.prewarm_async()
+            prewarm_start_menu_apps_async()
 
     def _detect_local_ollama_only(self, *, force_refresh: bool = False) -> bool:
         """Gate 2 local-only discovery: loopback Ollama vision models only."""

@@ -104,7 +104,7 @@ class CaptureConfig(BaseModel):
     target_width_px: int = Field(default=1536, ge=640, le=3840)
     jpeg_quality: int = Field(default=75, ge=40, le=95)
     ring_buffer_size: int = Field(default=4, ge=1, le=16)
-    uia_focus_timeout_ms: int = Field(default=30, ge=5, le=200)
+    uia_focus_timeout_ms: int = Field(default=15, ge=5, le=200)
     persist_raw_frames: bool = False  # Privacy default: RAM-only frames
 
 

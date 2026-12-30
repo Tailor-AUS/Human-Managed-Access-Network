@@ -390,6 +390,38 @@ def build_desktop_custom_tools(*, include_computer_use: bool = True) -> list[dic
                         "required": ["start_x", "start_y", "end_x", "end_y", "intent"],
                     },
                 },
+                {
+                    "type": "function",
+                    "name": "draw_path",
+                    "description": "Draw smooth geometric shapes or strokes inside a drawing canvas.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "monitor_id": {"type": "string"},
+                            "box": {
+                                "type": "array",
+                                "description": "Target canvas [x1, y1, x2, y2] in 0..999 monitor coords.",
+                                "items": {"type": "integer"},
+                                "minItems": 4,
+                                "maxItems": 4,
+                            },
+                            "shapes": {
+                                "type": "array",
+                                "description": "Compact shapes in 0..100 canvas coords: [\"circle\",cx,cy,r], [\"oval\",cx,cy,rx,ry], [\"arc\",cx,cy,r,start_deg,end_deg], [\"rect\",x1,y1,x2,y2], [\"line\",x1,y1,x2,y2], [\"poly\",x1,y1,x2,y2,...].",
+                            },
+                            "strokes": {
+                                "type": "array",
+                                "description": "Optional freehand strokes as lists of [x, y] points in 0..999.",
+                                "items": {
+                                    "type": "array",
+                                    "items": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
+                                },
+                            },
+                            "intent": {"type": "string"},
+                        },
+                        "required": ["intent"],
+                    },
+                },
             ]
         )
 
@@ -723,6 +755,20 @@ def is_ollama_model_loaded(base_url: str | None, model: str, *, timeout_s: float
         return False
 
 
+_OLLAMA_LOCAL_NUM_CTX = 2048
+
+
+def _is_gemma4_model(model: str) -> bool:
+    low = (model or "").strip().lower()
+    return "gemma4" in low or "gemma-4" in low
+
+
+def _is_recently_warm_local(endpoint: str, model: str, max_age_s: float = 180.0) -> bool:
+    with _PREWARM_LOCK:
+        ts = _PREWARMED_AT.get((endpoint, model), 0.0)
+    return ts > 0.0 and (time.monotonic() - ts) < max_age_s
+
+
 def prewarm_ollama_model_async(base_url: str, model: str, *, force: bool = False) -> None:
     """Keep the selected local Ollama vision model hot in VRAM and warm its prompt cache.
 
@@ -745,20 +791,27 @@ def prewarm_ollama_model_async(base_url: str, model: str, *, force: bool = False
     def _run() -> None:
         try:
             client = _get_http_client(endpoint)
+            payload: dict[str, Any] = {
+                "model": clean_model,
+                "stream": False,
+                "think": False,
+                "keep_alive": "60m",
+                "options": {
+                    "temperature": 0.0,
+                    "top_k": 1,
+                    "num_predict": 8,
+                    "num_ctx": _OLLAMA_LOCAL_NUM_CTX,
+                },
+                "messages": [
+                    {"role": "system", "content": _VISION_SYSTEM_PROMPT},
+                    {"role": "user", "content": "GOAL: warmup\nACTIVE MONITOR: DISPLAY1\nRECENT STEPS: (warmup)"},
+                ],
+            }
+            if not _is_gemma4_model(clean_model):
+                payload["format"] = "json"
             client.post(
                 f"{endpoint}/api/chat",
-                json={
-                    "model": clean_model,
-                    "format": "json",
-                    "stream": False,
-                    "think": False,
-                    "keep_alive": "60m",
-                    "options": {"temperature": 0.0, "num_predict": 8, "num_ctx": 4096},
-                    "messages": [
-                        {"role": "system", "content": _VISION_SYSTEM_PROMPT},
-                        {"role": "user", "content": "GOAL: warmup\nACTIVE MONITOR: DISPLAY1\nRECENT STEPS: (warmup)"},
-                    ],
-                },
+                json=payload,
                 timeout=150.0,
             )
             with _PREWARM_LOCK:
@@ -1095,6 +1148,58 @@ def translate_computer_use_call(
         )
         return AgentProposal(control="action", action=action, message=intent, monitor_id=mon, call_id=call_id, call_name=fn)
 
+    if fn in ("draw_path", "draw_strokes", "draw"):
+        raw_strokes = args.get("strokes") or args.get("paths") or []
+        parsed_strokes: list[list[tuple[int, int]]] = []
+        if isinstance(raw_strokes, list):
+            for st in raw_strokes[:16]:
+                if isinstance(st, list):
+                    pts: list[tuple[int, int]] = []
+                    for pt in st[:64]:
+                        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                            pts.append((_clamp_norm(pt[0]), _clamp_norm(pt[1])))
+                    if pts:
+                        parsed_strokes.append(pts)
+        raw_shapes = args.get("shapes") or []
+        parsed_shapes = [s for s in raw_shapes[:20] if isinstance(s, (list, tuple, dict))] if isinstance(raw_shapes, list) else []
+        raw_box = args.get("box") or args.get("canvas_box")
+        parsed_box: tuple[int, int, int, int] | None = None
+        if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+            parsed_box = (
+                _clamp_norm(raw_box[0]),
+                _clamp_norm(raw_box[1]),
+                _clamp_norm(raw_box[2]),
+                _clamp_norm(raw_box[3]),
+            )
+        if not parsed_strokes and not parsed_shapes:
+            return AgentProposal(
+                control="yield",
+                message="draw_path had no valid strokes or shapes; yielding to user.",
+                monitor_id=mon,
+                call_id=call_id,
+                call_name=fn,
+            )
+        if parsed_box is not None:
+            anchor_x = (parsed_box[0] + parsed_box[2]) // 2
+            anchor_y = (parsed_box[1] + parsed_box[3]) // 2
+        elif parsed_strokes:
+            anchor_x, anchor_y = parsed_strokes[0][0]
+        else:
+            anchor_x, anchor_y = 500, 500
+        action = DesktopAction(
+            kind=ActionKind.DRAW_PATH,
+            intent=intent or "Draw shapes",
+            monitor_id=mon,
+            x_norm=anchor_x,
+            y_norm=anchor_y,
+            strokes=parsed_strokes,
+            shapes=parsed_shapes,
+            canvas_box=parsed_box,
+            button=str(args.get("button") or "left"),  # type: ignore[arg-type]
+            model_safety_decision=safety,  # type: ignore[arg-type]
+        )
+        return AgentProposal(control="action", action=action, message=action.intent, monitor_id=mon, call_id=call_id, call_name=fn)
+
     if fn == "scroll":
         x_val = args.get("x", args.get("x_norm"))
         y_val = args.get("y", args.get("y_norm"))
@@ -1237,37 +1342,30 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
 
 _VISION_SYSTEM_PROMPT: str = "\n".join(
     [
-        "You are .HMAN Desktop Hands — the member's local desktop extension (Gate 3: terse, direct operator intent, no assistant-speak).",
-        "COORDINATES: (0,0) is TOP-LEFT, (999,999) is BOTTOM-RIGHT. Windows taskbar is along the bottom (y=965..998).",
-        "",
-        "RULES:",
-        "- Return ONLY ONE valid JSON object (no prose outside JSON).",
-        '- To highlight, point to, or show something WITHOUT clicking: ALWAYS emit {"action":"annotate_screen","monitor_id":"...","label":"...","box_norm":[x1,y1,x2,y2],"x":cx,"y":cy,"intent":"..."} (NEVER emit click!).',
-        "- To open/launch/switch to an app (e.g. Chrome, Edge, Bambu Studio, Blender, Outlook, Notepad): check FOREGROUND and INSTALLED APPS first. If it matches a benign app in INSTALLED APPS, emit {\"action\":\"launch_app\",\"app_name\":\"<exact name from INSTALLED APPS>\",\"intent\":\"Open ...\"}. Do NOT return 'done' unless that app IS visibly open/foreground!",
-        '- If the target app IS listed in VISIBLE WINDOWS, ALWAYS click its exact center=(cx,cy) (NEVER the top-left corner of box!) AND set "monitor_id" to that window\'s exact monitor_id (e.g. "DISPLAY2") — or call launch_app.',
-        "- Once the target app IS the FOREGROUND window on ACTIVE MONITOR, DO NOT click it again just to focus it — proceed directly to the user's task (e.g. drag_and_drop strokes to draw on a Paint canvas, type_text to write, or click the specific UI button).",
-        "- If the target app is NOT listed in VISIBLE WINDOWS (ignore chat/document mentions of the app name):",
-        '    * When start_menu_open=False: emit {"action":"press_key","key":"win","intent":"Open Start menu"} (NEVER type into an unrelated app!).',
-        "    * Only when start_menu_open=True: emit type_text with the app name and press_enter=true to search and launch it in one step.",
-        "- If RECENT STEPS says the previous action caused no screen change, DO NOT repeat the exact same action; try a different target, shortcut, or request_high_res_crop.",
-        "- Never bypass UAC/Bitdefender/password managers; use yield_to_user instead.",
-        "- For small text, use request_high_res_crop(x, y).",
-        '- Only return {"action":"done","summary":"..."} once the goal is visibly achieved in FOREGROUND.',
-        "",
-        "JSON SCHEMA (choose one `action` value):",
+        "You are .HMAN Desktop Hands, the member's local Windows desktop operator (Gate 3: terse, direct, no chatter).",
+        "COORDS: (0,0) top-left to (999,999) bottom-right on active monitor. Taskbar box=[0,965,999,999].",
+        "Return ONLY ONE compact raw JSON object (no markdown fences, no prose):",
+        '  {"action":"launch_app","app_name":"<exact from APPS>","intent":"..."}',
         '  {"action":"click|double_click|right_click|move|mouse_down|mouse_up","monitor_id":"DISPLAY1|DISPLAY2","x":0..999,"y":0..999,"intent":"..."}',
-        '  {"action":"drag_and_drop","start_x":0..999,"start_y":0..999,"end_x":0..999,"end_y":0..999,"intent":"..."}',
-        '  {"action":"scroll","x":0..999,"y":0..999,"direction":"up|down|left|right","magnitude_px":300,"intent":"..."}',
+        '  {"action":"drag_and_drop","monitor_id":"DISPLAY1|DISPLAY2","start_x":0..999,"start_y":0..999,"end_x":0..999,"end_y":0..999,"intent":"..."}',
+        '  {"action":"draw_path","monitor_id":"DISPLAY1|DISPLAY2","box":[x1,y1,x2,y2],"shapes":[["circle",cx,cy,r],["oval",cx,cy,rx,ry],["arc",cx,cy,r,start_deg,end_deg],["rect",x1,y1,x2,y2],["line",x1,y1,x2,y2],["poly",x1,y1,x2,y2,...]],"intent":"..."}',
         '  {"action":"type_text","text":"...","press_enter":false,"intent":"..."}',
-        '  {"action":"press_key|key_down|key_up","key":"win|enter|esc|tab|...","intent":"..."}',
+        '  {"action":"press_key|key_down|key_up","key":"win|enter|esc|tab|backspace","intent":"..."}',
         '  {"action":"hotkey","keys":["ctrl","l"],"intent":"..."}',
-        '  {"action":"launch_app","app_name":"<exact name from INSTALLED APPS>","intent":"Open ..."}',
+        '  {"action":"scroll","x":500,"y":500,"direction":"up|down|left|right","magnitude_px":300,"intent":"..."}',
+        '  {"action":"annotate_screen","monitor_id":"DISPLAY1|DISPLAY2","label":"...","box_norm":[x1,y1,x2,y2],"x":500,"y":500,"intent":"..."}',
         '  {"action":"request_high_res_crop","x":0..999,"y":0..999,"intent":"..."}',
-        '  {"action":"annotate_screen","monitor_id":"DISPLAY1|DISPLAY2","label":"...","box_norm":[x1,y1,x2,y2],"x":0..999,"y":0..999,"intent":"..."}',
         '  {"action":"switch_monitor","monitor_id":"DISPLAY1|DISPLAY2","intent":"..."}',
         '  {"action":"wait","wait_ms":500,"intent":"..."}',
         '  {"action":"yield_to_user","reason":"..."}',
         '  {"action":"done","summary":"..."}',
+        "RULES:",
+        "- Highlight/point/show WITHOUT clicking -> ALWAYS annotate_screen with tight box_norm (e.g. taskbar box_norm=[0,965,999,999]); NEVER click.",
+        "- Open/launch/switch app -> emit launch_app with exact name from APPS (or click window center if open; if unlisted, press_key win then type_text with press_enter=true when start_menu_open=True). Never emit done until the app is visibly open/foreground.",
+        "- Clicking inside FOREGROUND app: use exact OCR @(x,y) coords when available, strictly inside window_box=[x1,y1,x2,y2]. Never click a neighbouring window.",
+        '- Drawing shapes/faces/objects in Paint: once Paint is FOREGROUND, emit draw_path with box=<canvas_box from FOREGROUND> and shapes in clean 0..100 square canvas coords (center=(50,50); e.g. happy face: [["circle",50,50,34],["circle",38,40,4],["circle",62,40,4],["arc",50,52,18,20,160]]). Emit done on the next step.',
+        "- Never bypass UAC, Bitdefender, Windows Security, or password managers -> yield_to_user.",
+        "- If RECENT STEPS says previous action caused no screen change, try a different target, hotkey, or request_high_res_crop.",
     ]
 )
 
@@ -1396,12 +1494,12 @@ def _build_json_vision_user_prompt(
     """Dynamic per-step state prompt paired with static _VISION_SYSTEM_PROMPT for KV prompt caching."""
     win_lines: list[str] = []
     antigravity_boxes: list[tuple[int, int, int, int]] = []
-    for w in visible_windows[:14]:
+    for w in visible_windows[:10]:
         box = w.get("box_norm") or [0, 0, 999, 999]
         cx = (int(box[0]) + int(box[2])) // 2
         cy = (int(box[1]) + int(box[3])) // 2
         win_lines.append(
-            f"  - {w['process_name']} ({w['monitor_id']} center=({cx},{cy}) box={box}): {w['title'][:60]}"
+            f"  - {w['process_name']} ({w['monitor_id']} center=({cx},{cy}) box={box}): {w['title'][:52]}"
         )
         if (
             str(w.get("monitor_id") or "") == monitor_id
@@ -1440,7 +1538,7 @@ def _build_json_vision_user_prompt(
             matched_ocr.append(w)
         else:
             other_ocr.append(w)
-    ordered_ocr = (matched_ocr[:25] + taskbar_ocr[:20] + other_ocr[:35])[:75]
+    ordered_ocr = (matched_ocr[:18] + taskbar_ocr[:8] + other_ocr[:14])[:35]
     ocr_hints = [f"{w['text']}@({w['cx_norm']},{w['cy_norm']})" for w in ordered_ocr]
     lines = [
         f"GOAL: {goal}",
@@ -1459,11 +1557,13 @@ def _build_json_vision_user_prompt(
             f"CURSOR (0..999 on {monitor_id}): ({cursor_norm[0]}, {cursor_norm[1]})",
             f"FOREGROUND: {foreground_desc}",
             "VISIBLE WINDOWS:\n" + ("\n".join(win_lines) if win_lines else "  (none)"),
-            "INSTALLED APPS (valid for launch_app):\n  " + (", ".join(installed_apps[:50]) if installed_apps else "(none)"),
-            "OCR TEXT LOCATIONS (text@(x_norm,y_norm), excluding Antigravity chat):\n  " + (", ".join(ocr_hints) if ocr_hints else "(none)"),
-            "RECENT STEPS:\n" + ("\n".join(history_lines[-6:]) if history_lines else "  (first step)"),
         ]
     )
+    if installed_apps:
+        lines.append("APPS (valid for launch_app):\n  " + ", ".join(installed_apps[:45]))
+    if ocr_hints:
+        lines.append("OCR:\n  " + ", ".join(ocr_hints))
+    lines.append("RECENT STEPS:\n" + ("\n".join(history_lines[-5:]) if history_lines else "  (first step)"))
     return "\n".join(lines)
 
 
@@ -1833,26 +1933,35 @@ class VisionActionBackendClient:
             crop_norm_box=crop_norm_box,
         )
         b64 = base64.b64encode(image_bytes).decode("ascii")
-        warm = is_ollama_model_loaded(endpoint, model)
+        warm = _is_recently_warm_local(endpoint, model) or is_ollama_model_loaded(endpoint, model)
         eff_timeout = 18.0 if warm else max(float(timeout_s), 65.0)
         try:
             client = _get_http_client(endpoint)
             chunks: list[str] = []
+            req_payload: dict[str, Any] = {
+                "model": model,
+                "stream": True,
+                "think": False,
+                "keep_alive": "60m",
+                "options": {
+                    "temperature": 0.0,
+                    "top_k": 1,
+                    "num_predict": 240,
+                    "num_ctx": _OLLAMA_LOCAL_NUM_CTX,
+                },
+                "messages": [
+                    {"role": "system", "content": _VISION_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt, "images": [b64]},
+                ],
+            }
+            # Gemma 4 has a 262K vocab where llama.cpp GBNF format="json" slows token sampling;
+            # Gemma 4 reliably emits clean JSON at temp=0, top_k=1 with _extract_json_object.
+            if not _is_gemma4_model(model):
+                req_payload["format"] = "json"
             with client.stream(
                 "POST",
                 f"{endpoint}/api/chat",
-                json={
-                    "model": model,
-                    "format": "json",
-                    "stream": True,
-                    "think": False,
-                    "keep_alive": "60m",
-                    "options": {"temperature": 0.0, "num_predict": 140, "num_ctx": 4096},
-                    "messages": [
-                        {"role": "system", "content": _VISION_SYSTEM_PROMPT},
-                        {"role": "user", "content": user_prompt, "images": [b64]},
-                    ],
-                },
+                json=req_payload,
                 timeout=eff_timeout,
             ) as resp:
                 if resp.status_code != 200:

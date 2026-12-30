@@ -632,4 +632,118 @@ def test_cross_monitor_click_auto_switches_active_observation_monitor(isolated_d
     assert observed_monitors == ["DISPLAY1", "DISPLAY2"]
 
 
+def test_draw_path_shapes_translation_rasterization_and_safety():
+    """Verify compact viewBox 0..100 draw_path shapes render round circles strictly inside Paint canvas."""
+    from desktop_hands.actions import ActionKind, HeldInputLedger
+    from desktop_hands.backends import translate_computer_use_call
+    from desktop_hands.coordinates import MonitorInfo, Rect, build_topology_from_monitors
+    from desktop_hands.executor import Win32InputExecutor, rasterize_draw_shapes
+    from desktop_hands.policy import ForegroundContext, PolicyVerdict, SafetyPolicyEngine
+
+    prop = translate_computer_use_call(
+        "draw_path",
+        {
+            "monitor_id": "DISPLAY2",
+            "box": [535, 245, 965, 910],
+            "shapes": [
+                ["circle", 50, 50, 34],
+                ["circle", 38, 40, 4],
+                ["circle", 62, 40, 4],
+                ["arc", 50, 52, 18, 20, 160],
+            ],
+            "intent": "Draw happy face",
+        },
+    )
+    assert prop.control == "action"
+    assert prop.action is not None
+    assert prop.action.kind == ActionKind.DRAW_PATH
+    assert prop.action.canvas_box == (535, 245, 965, 910)
+    assert len(prop.action.shapes) == 4
+
+    mon = MonitorInfo(
+        monitor_id="DISPLAY2",
+        device_name=r"\\.\DISPLAY2",
+        is_primary=False,
+        bounds=Rect(0, -1440, 3440, 1440),
+        work_area=Rect(0, -1440, 3440, 1400),
+    )
+    strokes = rasterize_draw_shapes(prop.action.shapes, mon, canvas_box=prop.action.canvas_box)
+    assert len(strokes) == 4
+
+    # Head circle must be truly round in pixels despite 3440x1440 ultrawide aspect ratio
+    head_xs = [p[0] for p in strokes[0]]
+    head_ys = [p[1] for p in strokes[0]]
+    head_w = max(head_xs) - min(head_xs)
+    head_h = max(head_ys) - min(head_ys)
+    assert abs(head_w - head_h) <= 4, f"Expected round pixel circle, got {head_w}x{head_h}"
+
+    # Every rasterized pixel must lie strictly inside Paint's right-half canvas below the top ribbon
+    for st in strokes:
+        for px, py in st:
+            assert 1840 <= px <= 3325, f"x={px} escaped Paint canvas"
+            assert -1090 <= py <= -125, f"y={py} escaped Paint canvas"
+
+    # Safety policy allows drawing on Paint, blocks drawing on Bitdefender / elevated windows
+    policy = SafetyPolicyEngine()
+    paint_fg = ForegroundContext(hwnd=1, pid=1, process_name="mspaint.exe", window_title="Untitled - Paint")
+    bd_fg = ForegroundContext(hwnd=2, pid=2, process_name="seccenter.exe", window_title="Bitdefender Total Security")
+    assert policy.evaluate(prop.action, paint_fg).verdict == PolicyVerdict.ALLOW
+    assert policy.evaluate(prop.action, bd_fg).verdict == PolicyVerdict.BLOCK_AND_YIELD
+
+    # Dry-run execution simulates cleanly with zero OS SendInput calls
+    topo = build_topology_from_monitors([mon])
+    exec_res = Win32InputExecutor(HeldInputLedger()).execute(prop.action, topo, dry_run=True)
+    assert exec_res.executed is False
+    assert not exec_res.interrupted
+
+
+def test_gemma4_local_optimizations_canvas_and_ocr_gating():
+    """Verify Paint white-canvas detection, selective OCR gating, and Gemma 4 Ollama options."""
+    import numpy as np
+    from desktop_hands.agent import _estimate_paint_canvas_box, _needs_local_ocr
+    from desktop_hands.backends import _is_gemma4_model
+    from desktop_hands.coordinates import MonitorInfo, Rect
+    from desktop_hands.observation import CapturedFrame
+
+    assert _is_gemma4_model("gemma4:latest") is True
+    assert _is_gemma4_model("gemma4:26b") is True
+    assert _is_gemma4_model("qwen3-vl:8b") is False
+
+    # Selective OCR skips launch/taskbar/drawing goals and enables OCR for UI clicks
+    assert _needs_local_ocr("open bambu lab", "chrome.exe") is False
+    assert _needs_local_ocr("highlight the taskbar without clicking", "chrome.exe") is False
+    assert _needs_local_ocr("draw a happy face in paint", "mspaint.exe") is False
+    assert _needs_local_ocr("click Brushes in Paint", "mspaint.exe") is True
+
+    # White-canvas detection inside split-screen Paint window (right half of 3440x1440)
+    bgra = np.full((720, 1720, 4), 40, dtype=np.uint8)
+    bgra[180:640, 930:1630, :3] = 255  # white Paint canvas on right half below top ribbon
+    mon = MonitorInfo(
+        monitor_id="DISPLAY2",
+        device_name=r"\\.\DISPLAY2",
+        is_primary=False,
+        bounds=Rect(0, -1440, 1720, 720),
+        work_area=Rect(0, -1440, 1720, 700),
+    )
+    frame = CapturedFrame(
+        monitor_id="DISPLAY2",
+        device_name=mon.device_name,
+        physical_bounds=mon.bounds,
+        dpi_x=96,
+        dpi_y=96,
+        cursor_px=1200,
+        cursor_py=-1000,
+        captured_at_qpc_ns=0,
+        capture_backend="test",
+        capture_ms=1.0,
+        bgra=bgra,
+    )
+    cbox = _estimate_paint_canvas_box(frame, mon, [500, 0, 999, 970], "DISPLAY2")
+    assert 535 <= cbox[0] <= 575
+    assert 245 <= cbox[1] <= 290
+    assert 910 <= cbox[2] <= 955
+    assert 840 <= cbox[3] <= 895
+
+
+
 

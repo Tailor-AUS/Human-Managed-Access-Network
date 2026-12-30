@@ -28,6 +28,7 @@ class ActionKind(str, Enum):
     MOUSE_DOWN = "mouse_down"
     MOUSE_UP = "mouse_up"
     DRAG = "drag"
+    DRAW_PATH = "draw_path"
     SCROLL = "scroll"
     KEY_PRESS = "key_press"
     KEY_DOWN = "key_down"
@@ -56,6 +57,9 @@ class DesktopAction(BaseModel):
     y_norm: int | None = Field(default=None, ge=0, le=999)
     end_x_norm: int | None = Field(default=None, ge=0, le=999)
     end_y_norm: int | None = Field(default=None, ge=0, le=999)
+    strokes: list[list[tuple[int, int]]] = Field(default_factory=list)
+    shapes: list[Any] = Field(default_factory=list)
+    canvas_box: tuple[int, int, int, int] | None = None
     dx_px: int | None = None
     dy_px: int | None = None
     button: MouseButton = "left"

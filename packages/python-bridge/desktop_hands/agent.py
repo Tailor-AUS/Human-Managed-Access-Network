@@ -22,8 +22,10 @@ from desktop_hands.backends import (
     AgentProposal,
     AgentStepPlan,
     VisionActionBackendClient,
+    _is_recently_warm_local,
     check_backend_readiness,
     is_ollama_model_loaded,
+    resolve_ollama_base_url,
 )
 from desktop_hands.config import BackendProvider
 from desktop_hands.continuity import TaskStatus
@@ -150,6 +152,87 @@ def _is_app_launch_goal(goal: str) -> bool:
     return len(g.split()) <= 6
 
 
+def _needs_installed_apps_context(goal: str, fg_proc_low: str, visible_windows: list[dict[str, Any]]) -> bool:
+    """Include INSTALLED APPS only when opening/switching/drawing in an app that may need launching."""
+    g = (goal or "").lower()
+    if fg_proc_low in ("searchhost.exe", "startmenuexperiencehost.exe", "searchapp.exe"):
+        return True
+    if any(kw in g for kw in ("open", "launch", "start", "switch", "focus", "run", "paint", "draw", "chrome", "edge", "bambu", "blender", "outlook", "notepad", "excel", "word", "teams", "code")):
+        return True
+    return len(visible_windows) == 0
+
+
+def _needs_local_ocr(goal: str, fg_proc_low: str) -> bool:
+    """Skip slow full-screen WinRT OCR on app-launch, highlight-taskbar, and canvas-drawing steps."""
+    if _is_app_launch_goal(goal):
+        return False
+    g = (goal or "").lower()
+    if "taskbar" in g and _is_highlight_only_goal(goal):
+        return False
+    if fg_proc_low in ("mspaint.exe", "blender.exe") and any(
+        kw in g for kw in ("draw", "sketch", "paint", "face", "circle", "house", "sun", "star", "square")
+    ) and not any(kw in g for kw in ("click", "brush", "color", "colour", "file", "save", "menu", "tool", "select")):
+        return False
+    return True
+
+
+def _estimate_paint_canvas_box(
+    frame: Any,
+    mon: MonitorInfo,
+    window_box: list[int],
+    fg_monitor_id: str,
+) -> list[int]:
+    """Compute a tight safe canvas_box inside Paint below its top ribbon (~0.3 ms)."""
+    x1, y1, x2, y2 = (int(window_box[0]), int(window_box[1]), int(window_box[2]), int(window_box[3]))
+    bw = max(20, x2 - x1)
+    bh = max(20, y2 - y1)
+    # Default safe inset inside Windows 11 Paint (below titlebar + ribbon ~26% height)
+    fallback = [
+        min(998, x1 + max(8, round(bw * 0.06))),
+        min(998, y1 + max(20, round(bh * 0.27))),
+        max(1, x2 - max(8, round(bw * 0.06))),
+        max(1, y2 - max(10, round(bh * 0.08))),
+    ]
+    if fallback[2] <= fallback[0] + 10 or fallback[3] <= fallback[1] + 10:
+        return [x1, y1, x2, y2]
+    try:
+        if getattr(frame, "monitor_id", "") != fg_monitor_id:
+            return fallback
+        bgra = getattr(frame, "bgra", None)
+        if bgra is None:
+            return fallback
+        fh, fw = bgra.shape[:2]
+        # Search inside Paint window below ribbon (y >= y1 + 22% height), 4x decimated for <0.3ms
+        sx1 = max(0, min(fw - 1, round((x1 / 999.0) * (fw - 1))))
+        sy1 = max(0, min(fh - 1, round(((y1 + bh * 0.22) / 999.0) * (fh - 1))))
+        sx2 = max(sx1 + 4, min(fw, round((x2 / 999.0) * (fw - 1))))
+        sy2 = max(sy1 + 4, min(fh, round(((y2 - bh * 0.04) / 999.0) * (fh - 1))))
+        roi = bgra[sy1:sy2:4, sx1:sx2:4, :3]
+        if roi.size == 0:
+            return fallback
+        white_mask = (roi[:, :, 0] > 238) & (roi[:, :, 1] > 238) & (roi[:, :, 2] > 238)
+        if float(white_mask.mean()) < 0.12:
+            return fallback
+        ys, xs = white_mask.nonzero()
+        if len(xs) < 20:
+            return fallback
+        wx1_px = sx1 + int(xs.min()) * 4
+        wx2_px = sx1 + int(xs.max()) * 4
+        wy1_px = sy1 + int(ys.min()) * 4
+        wy2_px = sy1 + int(ys.max()) * 4
+        if (wx2_px - wx1_px) < 80 or (wy2_px - wy1_px) < 80:
+            return fallback
+        pad_x = max(8, round((wx2_px - wx1_px) * 0.04))
+        pad_y = max(8, round((wy2_px - wy1_px) * 0.04))
+        cx1, cy1 = monitor_px_to_normalized(mon, mon.bounds.left + wx1_px + pad_x, mon.bounds.top + wy1_px + pad_y)
+        cx2, cy2 = monitor_px_to_normalized(mon, mon.bounds.left + wx2_px - pad_x, mon.bounds.top + wy2_px - pad_y)
+        if cx2 > cx1 + 20 and cy2 > cy1 + 20:
+            return [cx1, cy1, cx2, cy2]
+    except Exception:
+        pass
+    return fallback
+
+
 def _ocr_words_in_crop_norm(ocr_words: list[dict[str, Any]], crop_bounds: Rect) -> list[dict[str, Any]]:
     """Express OCR words in crop-relative 0..999 coordinates so pixels and OCR share one frame."""
     cw = max(1, crop_bounds.width - 1)
@@ -197,7 +280,7 @@ class DesktopAgentRunner:
         self._pending_call_results: list[dict[str, Any]] = []
         self._remaining_turn_calls: list[tuple[str, str]] = []
         self._pending_crop_request: tuple[str, int, int, int, int] | None = None
-        self._prep_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="visor-prep")
+        self._prep_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="visor-prep")
 
     @property
     def is_running(self) -> bool:
@@ -556,7 +639,8 @@ class DesktopAgentRunner:
         initial_monitor_id: str,
     ) -> None:
         mon_id = initial_monitor_id
-        force_fresh_capture = True
+        # Step 1 can reuse a warm ring frame (<130ms old -> 0.2ms capture); post-action steps force fresh.
+        force_fresh_capture = False
         reobserve_retries = 0
 
         try:
@@ -629,32 +713,65 @@ class DesktopAgentRunner:
                                 ocr_words = _ocr_words_in_crop_norm(list(ocr_res.get("words") or []), crop_bounds)
                                 ocr_ms = float(ocr_res.get("wall_ms") or ocr_res.get("ocr_ms") or 0.0)
                 else:
+                    is_local_ollama = self._worker.config.models.provider == BackendProvider.LOCAL_OLLAMA
+                    # 768px = 16x48 Gemma 4 vision patch-aligned (114 vision tokens, ~10ms encode)
                     target_w = (
-                        800
-                        if self._worker.config.models.provider == BackendProvider.LOCAL_OLLAMA
+                        768
+                        if is_local_ollama
                         else self._worker.config.capture.target_width_px
                     )
-                    use_ocr = (
-                        self._worker.config.models.provider == BackendProvider.LOCAL_OLLAMA
-                        and self._is_current_run(run_id, run_abort)
-                    )
+                    jpeg_q = 72 if is_local_ollama else self._worker.config.capture.jpeg_quality
                     enc_fut = self._prep_pool.submit(
                         encode_frame_cv2,
                         frame,
                         target_width=target_w,
                         fmt="jpeg",
-                        quality=self._worker.config.capture.jpeg_quality,
+                        quality=jpeg_q,
                     )
-                    ocr_fut = (
-                        self._prep_pool.submit(
+                    # Inspect foreground & visible windows in parallel with JPEG encoding!
+                    fg_fut = self._prep_pool.submit(self._worker._inspect_foreground_bounded)
+                    wins_fut = self._prep_pool.submit(list_visible_windows, topo, 14)
+
+                    fg, fg_ms = fg_fut.result()
+                    visible_wins = wins_fut.result()
+                    fg_proc_low_pre = (fg.process_name or "").lower()
+
+                    ocr_fut = None
+                    if (
+                        is_local_ollama
+                        and self._is_current_run(run_id, run_abort)
+                        and _needs_local_ocr(goal, fg_proc_low_pre)
+                    ):
+                        # Crop OCR to the active foreground window when it sits on the active monitor
+                        # for sharper small-text coords and ~2-3x faster WinRT OCR.
+                        ocr_bgr = frame.bgra[:, :, :3]
+                        ocr_crop_bounds: Rect | None = None
+                        for w_item in visible_wins:
+                            if int(w_item.get("hwnd") or 0) == int(fg.hwnd or -1) and w_item.get("monitor_id") == mon.monitor_id:
+                                wb = w_item.get("box_norm")
+                                if isinstance(wb, list) and len(wb) == 4:
+                                    x1p, y1p = normalized_to_monitor_px(mon, wb[0], wb[1])
+                                    x2p, y2p = normalized_to_monitor_px(mon, wb[2], wb[3])
+                                    rx1 = max(0, x1p - mon.bounds.left)
+                                    ry1 = max(0, y1p - mon.bounds.top)
+                                    rx2 = min(frame.bgra.shape[1], max(rx1 + 64, x2p - mon.bounds.left))
+                                    ry2 = min(frame.bgra.shape[0], max(ry1 + 64, y2p - mon.bounds.top))
+                                    if (rx2 - rx1) >= 120 and (ry2 - ry1) >= 80:
+                                        ocr_bgr = frame.bgra[ry1:ry2, rx1:rx2, :3]
+                                        ocr_crop_bounds = Rect(
+                                            left=mon.bounds.left + rx1,
+                                            top=mon.bounds.top + ry1,
+                                            width=rx2 - rx1,
+                                            height=ry2 - ry1,
+                                        )
+                                break
+                        ocr_fut = self._prep_pool.submit(
                             self._worker.ocr_worker.recognize_image_bgr,
-                            frame.bgra[:, :, :3],
+                            ocr_bgr,
                             monitor=mon,
-                            max_width=960,
+                            crop_bounds=ocr_crop_bounds,
+                            max_width=768,
                         )
-                        if use_ocr
-                        else None
-                    )
                     encoded = enc_fut.result()
                     if ocr_fut is not None:
                         ocr_res = ocr_fut.result()
@@ -663,17 +780,20 @@ class DesktopAgentRunner:
                             ocr_ms = float(ocr_res.get("wall_ms") or ocr_res.get("ocr_ms") or 0.0)
 
                 self._worker.reobserved_since_last_mutation = True
-                fg, fg_ms = self._worker._inspect_foreground_bounded()
-                visible_wins = list_visible_windows(topo, limit=18)
+                if crop_bounds is not None:
+                    fg, fg_ms = self._worker._inspect_foreground_bounded()
+                    visible_wins = list_visible_windows(topo, limit=14)
 
                 if not self._is_current_run(run_id, run_abort):
                     break
 
                 # 3. REASON (Vision -> Next Discrete Action)
                 model_label = self._worker.config.models.fast_action_model
+                ep_local = resolve_ollama_base_url(self._worker.config.models.custom_base_url)
                 if (
                     self._worker.config.models.provider == BackendProvider.LOCAL_OLLAMA
-                    and not is_ollama_model_loaded(self._worker.config.models.custom_base_url, model_label)
+                    and not _is_recently_warm_local(ep_local, model_label)
+                    and not is_ollama_model_loaded(ep_local, model_label)
                 ):
                     self._set_phase(
                         "reasoning",
@@ -695,8 +815,26 @@ class DesktopAgentRunner:
                     "startmenuexperiencehost.exe",
                     "searchapp.exe",
                 )
+                fg_win_note = ""
+                fg_paint_canvas_box: tuple[int, int, int, int] | None = None
+                for w in visible_wins:
+                    if int(w.get("hwnd") or 0) == int(fg.hwnd or -1):
+                        wb = w.get("box_norm") or [0, 0, 999, 999]
+                        wcx = (int(wb[0]) + int(wb[2])) // 2
+                        wcy = (int(wb[1]) + int(wb[3])) // 2
+                        fg_mon_id = str(w.get("monitor_id") or mon.monitor_id)
+                        canvas_note = ""
+                        if fg_proc_low == "mspaint.exe":
+                            cbox = _estimate_paint_canvas_box(frame, mon, wb, fg_mon_id)
+                            fg_paint_canvas_box = (int(cbox[0]), int(cbox[1]), int(cbox[2]), int(cbox[3]))
+                            canvas_note = f" | canvas_box={cbox}"
+                        fg_win_note = (
+                            f" | fg_monitor={fg_mon_id} | window_box={wb} | "
+                            f"window_center=({wcx},{wcy}){canvas_note}"
+                        )
+                        break
                 fg_desc = (
-                    f"{fg.process_name} | \"{fg.window_title[:70]}\" | "
+                    f"{fg.process_name} | \"{fg.window_title[:70]}\"{fg_win_note} | "
                     f"start_menu_open={start_menu_open} | elevated={fg.is_elevated} | "
                     f"focused={fg.focused_control_name or 'unknown'}"
                 )
@@ -705,7 +843,11 @@ class DesktopAgentRunner:
                     pending_results = list(self._pending_call_results)
                     self._pending_call_results = []
 
-                installed_apps = list_safe_installed_app_names(limit=60)
+                installed_apps = (
+                    list_safe_installed_app_names(limit=45)
+                    if _needs_installed_apps_context(goal, fg_proc_low, visible_wins)
+                    else []
+                )
                 plan: AgentStepPlan = self._backend.plan_next_step(
                     routing=self._worker.config.models,
                     goal=goal,
@@ -1015,6 +1157,21 @@ class DesktopAgentRunner:
                         self._finish_state(task_id, "paused", TaskStatus.PAUSED, "No executable action proposed.")
                         return
 
+                    # Keep Paint drawing strictly below the top ribbon and inside the detected white canvas
+                    if action.kind == ActionKind.DRAW_PATH and fg_paint_canvas_box is not None:
+                        if action.canvas_box is None:
+                            action = action.model_copy(update={"canvas_box": fg_paint_canvas_box})
+                        else:
+                            bx1, by1, bx2, by2 = action.canvas_box
+                            clamped = (
+                                max(fg_paint_canvas_box[0], min(fg_paint_canvas_box[2] - 10, bx1)),
+                                max(fg_paint_canvas_box[1], min(fg_paint_canvas_box[3] - 10, by1)),
+                                min(fg_paint_canvas_box[2], max(fg_paint_canvas_box[0] + 10, bx2)),
+                                min(fg_paint_canvas_box[3], max(fg_paint_canvas_box[1] + 10, by2)),
+                            )
+                            if clamped != action.canvas_box:
+                                action = action.model_copy(update={"canvas_box": clamped})
+
                     # Enforce focus verification during inference: stamp observed foreground process on untargeted TYPE_TEXT
                     if (
                         action.kind == ActionKind.TYPE_TEXT
@@ -1215,7 +1372,7 @@ class DesktopAgentRunner:
                     with self._lock:
                         self._pending_call_results = call_results_this_turn
 
-                settle_s = 0.10
+                settle_s = 0.06
                 launched_app_action = next(
                     (p.action for p in proposals if p.action is not None and p.action.kind == ActionKind.LAUNCH_APP),
                     None,

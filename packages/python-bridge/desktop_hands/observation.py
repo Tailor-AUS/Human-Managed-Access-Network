@@ -235,6 +235,11 @@ def encode_frame_cv2(
     t0 = time.perf_counter_ns()
     h, w = frame.bgra.shape[:2]
     bgr = frame.bgra[:, :, :3]
+    # Pre-decimate 2x when shrinking >2.2x (e.g. 3440x1440 -> 768x321) so cv2.resize
+    # touches 4x fewer bytes (~38ms -> ~10ms on ultrawide frames).
+    if target_width < w and w >= int(target_width * 2.2):
+        bgr = frame.bgra[::2, ::2, :3]
+        h, w = bgr.shape[:2]
     if target_width < w:
         scale = target_width / float(w)
         out_w = target_width
