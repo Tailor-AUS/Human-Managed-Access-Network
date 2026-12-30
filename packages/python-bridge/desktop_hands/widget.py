@@ -112,20 +112,12 @@ def next_primary_armed_mode(current_mode: str) -> str:
 
 BRAIN_PRESETS: tuple[dict[str, Any], ...] = (
     {
-        "id": "local_26b",
-        "label": "Local 26B",
+        "id": "local",
+        "label": "Local E4B",
         "provider": "local_ollama",
-        "model": "gemma4:26b",
+        "model": "gemma4:latest",
         "allow_cloud": False,
         "priority_tier": False,
-    },
-    {
-        "id": "gemini_35",
-        "label": "Gemini 3.5 CU",
-        "provider": "gemini_direct",
-        "model": "gemini-3.5-flash-lite",
-        "allow_cloud": True,
-        "priority_tier": True,
     },
     {
         "id": "gemini_31",
@@ -136,6 +128,22 @@ BRAIN_PRESETS: tuple[dict[str, Any], ...] = (
         "priority_tier": True,
     },
     {
+        "id": "gemini_35",
+        "label": "Gemini 3.5 CU",
+        "provider": "gemini_direct",
+        "model": "gemini-3.5-flash-lite",
+        "allow_cloud": True,
+        "priority_tier": True,
+    },
+    {
+        "id": "local_26b",
+        "label": "Local 26B",
+        "provider": "local_ollama",
+        "model": "gemma4:26b",
+        "allow_cloud": False,
+        "priority_tier": False,
+    },
+    {
         "id": "gemini_helium",
         "label": "Gemini Helium",
         "provider": "gemini_direct",
@@ -143,26 +151,18 @@ BRAIN_PRESETS: tuple[dict[str, Any], ...] = (
         "allow_cloud": True,
         "priority_tier": True,
     },
-    {
-        "id": "local",
-        "label": "Local E4B",
-        "provider": "local_ollama",
-        "model": "gemma4:latest",
-        "allow_cloud": False,
-        "priority_tier": False,
-    },
 )
 
 
 def next_brain_preset(provider: str, model: str) -> dict[str, Any]:
-    """Cycle cleanly through Local 26B -> Gemini 3.5 CU -> Gemini 3.1 <1s -> Helium -> Local E4B."""
+    """Cycle cleanly: Local E4B -> Gemini 3.1 <1s -> Gemini 3.5 CU -> Local 26B -> Helium."""
     cur_p = (provider or "").lower()
     cur_m = (model or "").lower()
     for idx, preset in enumerate(BRAIN_PRESETS):
         if preset["provider"] == cur_p and preset["model"].lower() == cur_m:
             return BRAIN_PRESETS[(idx + 1) % len(BRAIN_PRESETS)]
     if cur_p == "local_ollama":
-        return BRAIN_PRESETS[1]  # Jump straight to Gemini 3.5 CU from unknown local model
+        return BRAIN_PRESETS[1]
     return BRAIN_PRESETS[0]
 
 

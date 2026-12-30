@@ -478,17 +478,17 @@ def test_clippy_widget_headless_helpers_and_multi_monitor_dock():
     assert next_primary_armed_mode("confirm_each") == "armed_guarded"
     assert next_primary_armed_mode("armed_guarded") == "dry_run"
 
-    # Brain preset cycling: Local 26B -> Gemini 3.5 CU -> Gemini 3.1 <1s -> Gemini Helium -> Local E4B -> Local 26B
-    b0 = next_brain_preset("local_ollama", "gemma4:latest")
-    assert b0["model"] == "gemma4:26b" and b0["allow_cloud"] is False
-    b1 = next_brain_preset(b0["provider"], b0["model"])
-    assert b1["model"] == "gemini-3.5-flash-lite" and b1["allow_cloud"] is True
+    # Brain preset cycling: Local E4B -> Gemini 3.1 <1s -> Gemini 3.5 CU -> Local 26B -> Gemini Helium -> Local E4B
+    b1 = next_brain_preset("local_ollama", "gemma4:latest")
+    assert b1["model"] == "gemini-3.1-flash-lite" and b1["allow_cloud"] is True
     b2 = next_brain_preset(b1["provider"], b1["model"])
-    assert b2["model"] == "gemini-3.1-flash-lite"
+    assert b2["model"] == "gemini-3.5-flash-lite"
     b3 = next_brain_preset(b2["provider"], b2["model"])
-    assert b3["model"] == "gemini-helium"
+    assert b3["provider"] == "local_ollama" and b3["model"] == "gemma4:26b" and b3["allow_cloud"] is False
     b4 = next_brain_preset(b3["provider"], b3["model"])
-    assert b4["provider"] == "local_ollama" and b4["model"] == "gemma4:latest" and b4["allow_cloud"] is False
+    assert b4["model"] == "gemini-helium"
+    b5 = next_brain_preset(b4["provider"], b4["model"])
+    assert b5["provider"] == "local_ollama" and b5["model"] == "gemma4:latest" and b5["allow_cloud"] is False
     assert format_brain_label("local_ollama", "gemma4:26b") == "Local 26B"
     assert format_brain_label("gemini_direct", "gemini-3.5-flash-lite") == "Gemini 3.5 CU"
 

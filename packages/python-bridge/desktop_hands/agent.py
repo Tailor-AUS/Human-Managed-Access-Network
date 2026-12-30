@@ -722,6 +722,7 @@ class DesktopAgentRunner:
                     previous_interaction_id=prev_int_id,
                     pending_function_results=pending_results,
                     crop_norm_box=crop_norm_box,
+                    abort_event=run_abort,
                 )
 
                 if not self._is_current_run(run_id, run_abort):

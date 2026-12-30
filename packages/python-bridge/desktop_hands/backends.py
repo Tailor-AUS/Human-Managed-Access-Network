@@ -799,14 +799,15 @@ def detect_ollama_vision_models(
                 for tag in ("gemma4", "gemma-4", "qwen3.6", "qwen2.5vl", "qwen2-vl", "llava", "llama3.2-vision", "minicpm-v", "vl")
             )
         ]
-        # Prefer gemma4:26b (26B MoE, 4B active — fits 4090 24 GB VRAM) then qwen3-vl then other gemma4
+        # Prefer <= 6 GB VRAM vision models that NEVER trigger Windows WDDM VRAM paging
+        # on a busy 24 GB desktop (4090 with Chrome/Bambu/Broadcast uses ~5-6 GB already).
         def _rank(name: str) -> tuple[int, str]:
             low = name.lower()
-            if "gemma4:26b" in low or "gemma-4-26b" in low:
+            if "qwen3-vl" in low or "qwen2.5vl" in low:
                 return (0, low)
-            if "qwen3-vl" in low:
+            if ("gemma4" in low or "gemma-4" in low) and "26b" not in low and "31b" not in low:
                 return (1, low)
-            if "gemma4" in low or "gemma-4" in low:
+            if "gemma4:26b" in low or "gemma-4-26b" in low:
                 return (2, low)
             return (3, low)
 
@@ -1547,6 +1548,7 @@ class VisionActionBackendClient:
         crop_norm_box: tuple[int, int, int, int] | None = None,
         use_precision_tier: bool = False,
         timeout_s: float = 25.0,
+        abort_event: threading.Event | None = None,
     ) -> AgentStepPlan:
         if routing.provider in (BackendProvider.GEMINI_DIRECT, BackendProvider.GEMINI_VERTEX):
             if not routing.allow_cloud_escalation:
@@ -1589,6 +1591,7 @@ class VisionActionBackendClient:
                 installed_apps=installed_apps or [],
                 crop_norm_box=crop_norm_box,
                 timeout_s=timeout_s,
+                abort_event=abort_event,
             )
         if (
             routing.provider != BackendProvider.LOCAL_OLLAMA
@@ -1808,6 +1811,7 @@ class VisionActionBackendClient:
         installed_apps: list[str] | None = None,
         crop_norm_box: tuple[int, int, int, int] | None = None,
         timeout_s: float = 25.0,
+        abort_event: threading.Event | None = None,
     ) -> AgentStepPlan:
         t0 = time.perf_counter_ns()
         endpoint = resolve_ollama_base_url(routing.custom_base_url)
@@ -1829,16 +1833,18 @@ class VisionActionBackendClient:
             crop_norm_box=crop_norm_box,
         )
         b64 = base64.b64encode(image_bytes).decode("ascii")
-        # Allow enough headroom for a cold VRAM weight load (~40 s), while warm steps finish in ~0.2-0.6 s
-        eff_timeout = max(float(timeout_s), 65.0)
+        warm = is_ollama_model_loaded(endpoint, model)
+        eff_timeout = 18.0 if warm else max(float(timeout_s), 65.0)
         try:
             client = _get_http_client(endpoint)
-            resp = client.post(
+            chunks: list[str] = []
+            with client.stream(
+                "POST",
                 f"{endpoint}/api/chat",
                 json={
                     "model": model,
                     "format": "json",
-                    "stream": False,
+                    "stream": True,
                     "think": False,
                     "keep_alive": "60m",
                     "options": {"temperature": 0.0, "num_predict": 140, "num_ctx": 4096},
@@ -1848,19 +1854,39 @@ class VisionActionBackendClient:
                     ],
                 },
                 timeout=eff_timeout,
-            )
+            ) as resp:
+                if resp.status_code != 200:
+                    err_body = resp.read().decode("utf-8", errors="replace")[:200]
+                    return AgentStepPlan(
+                        infer_ms=round((time.perf_counter_ns() - t0) / 1e6, 2),
+                        model_used=model,
+                        provider_used="local_ollama",
+                        error=f"Ollama HTTP {resp.status_code}: {err_body}",
+                    )
+                for line in resp.iter_lines():
+                    if abort_event is not None and abort_event.is_set():
+                        # Closing the stream cancels Ollama server-side generation immediately!
+                        return AgentStepPlan(
+                            infer_ms=round((time.perf_counter_ns() - t0) / 1e6, 2),
+                            model_used=model,
+                            provider_used="local_ollama",
+                            error="Aborted by user.",
+                        )
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    piece = str((obj.get("message") or {}).get("content") or "")
+                    if piece:
+                        chunks.append(piece)
+                    if obj.get("done"):
+                        break
             infer_ms = round((time.perf_counter_ns() - t0) / 1e6, 2)
-            if resp.status_code != 200:
-                return AgentStepPlan(
-                    infer_ms=infer_ms,
-                    model_used=model,
-                    provider_used="local_ollama",
-                    error=f"Ollama HTTP {resp.status_code}: {resp.text[:200]}",
-                )
             with _PREWARM_LOCK:
                 _PREWARMED_AT[(endpoint, model)] = time.monotonic()
-            data = resp.json()
-            raw = str((data.get("message") or {}).get("content") or "").strip()
+            raw = "".join(chunks).strip()
             parsed = _extract_json_object(raw)
             if not parsed:
                 return AgentStepPlan(
