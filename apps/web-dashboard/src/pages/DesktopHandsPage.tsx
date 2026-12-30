@@ -6,6 +6,7 @@ import {
   Camera,
   Check,
   Eye,
+  Lock,
   Mic,
   Monitor,
   Pause,
@@ -14,6 +15,7 @@ import {
   ScanText,
   Shield,
   Square,
+  Unlock,
   X,
 } from 'lucide-react'
 import {
@@ -36,8 +38,40 @@ export function DesktopHandsPage() {
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [voiceBusy, setVoiceBusy] = useState(false)
+  const [g5Passphrase, setG5Passphrase] = useState('')
+  const [g5Busy, setG5Busy] = useState(false)
+  const [micDevices, setMicDevices] = useState<Array<{ deviceId: string; label: string }>>([])
+  const [selectedMicId, setSelectedMicId] = useState<string>('')
 
   const recorder = useVoiceRecorder()
+
+  const refreshMics = useCallback(async () => {
+    try {
+      if (!navigator.mediaDevices?.enumerateDevices) return
+      const all = await navigator.mediaDevices.enumerateDevices()
+      const inputs = all
+        .filter((d) => d.kind === 'audioinput')
+        .map((d, idx) => ({
+          deviceId: d.deviceId,
+          label: d.label || (d.deviceId === 'default' ? 'System Default Mic' : `Microphone ${idx + 1}`),
+        }))
+      setMicDevices(inputs)
+      setSelectedMicId((prev) => {
+        if (prev && inputs.some((d) => d.deviceId === prev)) return prev
+        const airpods = inputs.find((d) => d.label.toLowerCase().includes('airpod'))
+        return airpods ? airpods.deviceId : inputs[0]?.deviceId ?? ''
+      })
+    } catch {
+      // Ignore permission errors before first mic grant
+    }
+  }, [])
+
+  useEffect(() => {
+    void refreshMics()
+    const handler = () => void refreshMics()
+    navigator.mediaDevices?.addEventListener?.('devicechange', handler)
+    return () => navigator.mediaDevices?.removeEventListener?.('devicechange', handler)
+  }, [refreshMics])
 
   const loadState = useCallback(async () => {
     try {
@@ -181,7 +215,38 @@ export function DesktopHandsPage() {
       }
       return
     }
-    await recorder.start()
+    await recorder.start(selectedMicId || undefined)
+    void refreshMics()
+  }
+
+  const handleGate5Unlock = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!g5Passphrase) return
+    setG5Busy(true)
+    try {
+      await hman.gate5Unlock(g5Passphrase)
+      setG5Passphrase('')
+      setError(null)
+      setNotice('Gate 5 voice-bound verification ARMED')
+      await loadState()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gate 5 unlock failed')
+    } finally {
+      setG5Busy(false)
+    }
+  }
+
+  const handleGate5Lock = async () => {
+    setG5Busy(true)
+    try {
+      await hman.gate5Lock()
+      setNotice('Gate 5 locked')
+      await loadState()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gate 5 lock failed')
+    } finally {
+      setG5Busy(false)
+    }
   }
 
   const handleConfirm = async (id: string, approved: boolean) => {
@@ -310,9 +375,46 @@ export function DesktopHandsPage() {
         >
           G5 {g?.gate5_armed ? 'Voice-Bound Armed' : g?.gate5_enrolled ? 'Voice Locked' : 'Voice Unenrolled'}
         </span>
+        {g?.gate5_armed && (
+          <button
+            type="button"
+            disabled={g5Busy}
+            onClick={() => void handleGate5Lock()}
+            className="inline-flex items-center gap-1 rounded-full border border-border bg-background px-2.5 py-0.5 text-text-secondary hover:text-white"
+          >
+            <Lock className="h-3 w-3" /> Lock G5
+          </button>
+        )}
         {notice && <span className="ml-auto text-primary font-medium">{notice}</span>}
         {error && <span className="ml-auto text-red-400 font-medium">{error}</span>}
       </div>
+
+      {/* Inline Gate 5 Passphrase Unlock (when voice reference is enrolled but locked) */}
+      {g?.gate5_enrolled && !g?.gate5_armed && (
+        <form
+          onSubmit={handleGate5Unlock}
+          className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-xs"
+        >
+          <Unlock className="h-4 w-4 text-amber-300 shrink-0" />
+          <span className="text-amber-200 font-medium">
+            Gate 5 Voice Lock: enter your .HMAN passphrase to decrypt your voice reference in RAM for Speak (G5).
+          </span>
+          <input
+            type="password"
+            value={g5Passphrase}
+            onChange={(e) => setG5Passphrase(e.target.value)}
+            placeholder="Member passphrase…"
+            className="ml-auto w-48 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs text-white placeholder:text-text-secondary focus:border-primary focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={g5Busy || !g5Passphrase}
+            className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-black hover:bg-amber-400 disabled:opacity-50"
+          >
+            {g5Busy ? 'Unlocking…' : 'Unlock Gate 5'}
+          </button>
+        </form>
+      )}
 
       {/* Deliberate Task & Gate-5 Voice Command Bar */}
       <form onSubmit={handleRunTask} className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-surface p-3">
@@ -572,6 +674,24 @@ export function DesktopHandsPage() {
                 {state?.voice?.whisper?.available
                   ? `${state.voice.whisper.model} (${state.voice.whisper.device ?? 'cached'})`
                   : 'Windows SAPI fallback'}
+              </span>
+              <span className="text-text-secondary">Browser Mic</span>
+              <span>
+                <select
+                  value={selectedMicId}
+                  onChange={(e) => setSelectedMicId(e.target.value)}
+                  className="w-full rounded border border-border bg-background px-2 py-1 text-[11px] text-white"
+                >
+                  {micDevices.length === 0 ? (
+                    <option value="">System Default (AirPods Pro)</option>
+                  ) : (
+                    micDevices.map((d) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label}
+                      </option>
+                    ))
+                  )}
+                </select>
               </span>
               <span className="text-text-secondary">Held Inputs</span>
               <span className="font-mono">{state?.held_inputs?.length ?? 0} active holds</span>

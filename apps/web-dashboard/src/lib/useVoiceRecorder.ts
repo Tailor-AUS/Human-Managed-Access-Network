@@ -9,7 +9,7 @@ interface UseVoiceRecorderResult {
   level: number                // live input level 0..1
   elapsedMs: number
   error: string | null
-  start: () => Promise<void>
+  start: (deviceId?: string) => Promise<void>
   stop: () => Promise<Blob | null>
   reset: () => void
 }
@@ -53,7 +53,7 @@ export function useVoiceRecorder(): UseVoiceRecorderResult {
     setError(null)
   }, [cleanup])
 
-  const start = useCallback(async () => {
+  const start = useCallback(async (deviceId?: string) => {
     if (state === 'recording') return
     try {
       setState('requesting')
@@ -62,6 +62,7 @@ export function useVoiceRecorder(): UseVoiceRecorderResult {
 
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
+          ...(deviceId ? { deviceId: { ideal: deviceId } } : {}),
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: false,
