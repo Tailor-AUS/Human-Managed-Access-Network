@@ -63,7 +63,7 @@ jobs:
           python-version: "3.12"
       - run: |
           cd packages/python-bridge
-          python -m py_compile core.py api/server.py enrollment/enroll_voice.py
+          python -m py_compile core.py api/server.py api/desktop.py enrollment/enroll_voice.py desktop_hands/*.py
 
   dotnet-relay-listener:
     name: .NET relay listener

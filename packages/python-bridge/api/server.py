@@ -70,8 +70,12 @@ async def lifespan(_app: "FastAPI"):
         print(f"[startup] sensor auto-start scheduling failed: {e}")
         traceback.print_exc()
     yield
-    # No shutdown work — daemon threads die with the process. Existing
-    # /api/sensors/stop_all is still available for graceful teardown.
+    # Release any held desktop inputs and stop Desktop Hands background threads cleanly
+    try:
+        from api import desktop as _desktop_shutdown
+        _desktop_shutdown.shutdown_desktop_hands()
+    except Exception:
+        pass
 
 
 app = FastAPI(title=".HMAN Member Bridge", version="0.1.0", lifespan=lifespan)
@@ -79,7 +83,13 @@ app = FastAPI(title=".HMAN Member Bridge", version="0.1.0", lifespan=lifespan)
 # Allowed origins:
 #   dev (localhost)
 #   anything listed in HMAN_ALLOWED_ORIGINS (comma-separated) for production
-_default_origins = ["http://localhost:5173", "http://localhost:5174", "http://127.0.0.1:5173"]
+_default_origins = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:5173",
+    "http://localhost:5174",
+    "http://127.0.0.1:5173",
+]
 _extra = os.environ.get("HMAN_ALLOWED_ORIGINS", "").strip()
 _allowed_origins = _default_origins + [o.strip() for o in _extra.split(",") if o.strip()]
 
@@ -1267,8 +1277,123 @@ _connectors_router.configure_gate5_check(_gate5_freshness_check)
 app.include_router(_connectors_router.router)
 
 
+# ── Desktop Hands (Windows visual observation & gated actuation) ────
+
+from api import desktop as _desktop_router  # noqa: E402
+
+
+def _desktop_gate1_ping(method: str) -> None:
+    global _gate1_last_trigger
+    _gate1_last_trigger = datetime.now(core.AEST).isoformat()
+
+
+def _desktop_gate5_status() -> dict:
+    with _gate5_lock:
+        return {
+            "enrolled": core.has_enrollment(),
+            "armed": _gate5_reference is not None,
+            "threshold": _gate5_threshold,
+            "last_activation": _gate5_last_activation,
+        }
+
+
+def _desktop_verify_gate5_audio(audio_np: np.ndarray) -> dict:
+    """Verify mono float32 16 kHz audio against .HMAN Gate 5 before any transcription."""
+    global _gate5_accepts, _gate5_rejects, _gate5_last_activation
+    enrolled = core.has_enrollment()
+    with _gate5_lock:
+        ref = _gate5_reference
+        threshold = _gate5_threshold
+    if ref is None:
+        return {
+            "enrolled": enrolled,
+            "armed": False,
+            "passing": not enrolled,
+            "score": None,
+            "threshold": threshold,
+        }
+    if len(audio_np) / core.SAMPLE_RATE < 0.4:
+        return {
+            "enrolled": True,
+            "armed": True,
+            "passing": False,
+            "score": 0.0,
+            "threshold": threshold,
+        }
+    emb, _ms = core.embed_audio(audio_np)
+    score = float(
+        np.dot(emb / (np.linalg.norm(emb) + 1e-9), ref / (np.linalg.norm(ref) + 1e-9))
+    )
+    passing = score >= threshold
+    now_iso = datetime.now(core.AEST).isoformat()
+    with _gate5_lock:
+        if passing:
+            _gate5_accepts += 1
+            _gate5_last_activation = now_iso
+        else:
+            _gate5_rejects += 1
+        _gate5_events.append({"ts": now_iso, "passing": passing, "score": round(score, 3)})
+    try:
+        event = {
+            "ts": now_iso,
+            "gate": 5,
+            "surface": "desktop_hands",
+            "passing": passing,
+            "score": round(score, 4),
+            "threshold": threshold,
+        }
+        with open(core.LOGS_DIR / "gate_events.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(event) + "\n")
+    except Exception:
+        pass
+    return {
+        "enrolled": True,
+        "armed": True,
+        "passing": passing,
+        "score": round(score, 4),
+        "threshold": threshold,
+    }
+
+
+def _desktop_receptivity_status() -> dict:
+    try:
+        from receptivity import load_budget
+        b = load_budget()
+        return {"remaining": b.remaining, "limit": b.limit}
+    except Exception:
+        return {}
+
+
+_desktop_router.configure_hman_hooks(
+    on_gate1_ping=_desktop_gate1_ping,
+    get_gate5_status=_desktop_gate5_status,
+    verify_gate5_audio=_desktop_verify_gate5_audio,
+    decode_audio=_decode_audio,
+    get_receptivity_status=_desktop_receptivity_status,
+)
+app.include_router(_desktop_router.router)
+
+
 # ── Dev entrypoint ──────────────────────────────────────────────────
 
 if __name__ == "__main__":
+    import argparse
     import uvicorn
+
+    parser = argparse.ArgumentParser(description=".HMAN Member Bridge")
+    parser.add_argument(
+        "--widget",
+        action="store_true",
+        help="Also launch the Clippy-style floating .HMAN desktop companion widget (no browser needed)",
+    )
+    args, _unknown = parser.parse_known_args()
+    if args.widget:
+        from desktop_hands.widget import launch_widget_process
+
+        threading.Thread(
+            target=launch_widget_process,
+            kwargs={"base_url": "http://127.0.0.1:8765"},
+            name="hman-clippy-widget",
+            daemon=True,
+        ).start()
     uvicorn.run(app, host="127.0.0.1", port=8765, log_level="info")

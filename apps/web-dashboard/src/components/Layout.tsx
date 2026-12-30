@@ -2,6 +2,7 @@ import { Outlet, NavLink } from 'react-router-dom'
 import {
   Power,
   Folder,
+  Monitor,
   Settings,
   Mic,
   Shield,
@@ -9,6 +10,7 @@ import {
 
 const navItems = [
   { path: '/app', label: 'Subconscious', icon: Power, end: true },
+  { path: '/app/desktop', label: 'Desktop', icon: Monitor },
   { path: '/app/onboarding', label: 'Onboarding', icon: Mic },
   { path: '/app/memory', label: 'Memory', icon: Folder },
   { path: '/app/settings', label: 'Settings', icon: Settings },

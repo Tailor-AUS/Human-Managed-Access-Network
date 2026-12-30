@@ -408,6 +408,26 @@ export class HmanGate {
       case 'export_vault_data':
         return this.handleExportVaultData(args);
 
+      case 'desktop_observe':
+        return this.callDesktopBridge('/api/desktop/observe', 'POST', args);
+
+      case 'desktop_ocr':
+        return this.callDesktopBridge('/api/desktop/ocr', 'POST', args);
+
+      case 'desktop_annotate':
+        return this.callDesktopBridge('/api/desktop/annotate', 'POST', args);
+
+      case 'desktop_act':
+        return this.handleDesktopAct(args);
+
+      case 'desktop_stop_and_release':
+        return this.callDesktopBridge('/api/desktop/stop', 'POST', {
+          reason: typeof args.reason === 'string' && args.reason.trim() ? args.reason : 'MCP emergency stop',
+        });
+
+      case 'desktop_task_status':
+        return this.callDesktopBridge('/api/desktop/state', 'GET');
+
       default:
         return { error: `Tool not implemented: ${name}` };
     }
@@ -917,6 +937,52 @@ export class HmanGate {
         note: `Export prepared in ${format} format. In production, this would generate a downloadable file.`,
       },
     };
+  }
+
+  /**
+   * Call the local .HMAN Python bridge Desktop Hands endpoints (loopback only by default).
+   * Note: human-only `/api/desktop/mode` and `/api/desktop/confirmations/*` are intentionally
+   * NOT exposed to external MCP models.
+   */
+  private async callDesktopBridge(
+    endpoint: string,
+    method: 'GET' | 'POST',
+    body?: Record<string, unknown>,
+  ): Promise<unknown> {
+    const base = (process.env.HMAN_BRIDGE_URL || 'http://127.0.0.1:8765').replace(/\/+$/, '');
+    const token = process.env.HMAN_AUTH_TOKEN?.trim();
+    const headers: Record<string, string> = {};
+    if (method === 'POST') headers['Content-Type'] = 'application/json';
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const resp = await fetch(`${base}${endpoint}`, {
+      method,
+      headers,
+      body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
+    });
+    const text = await resp.text();
+    let parsed: unknown = text;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      // keep raw text
+    }
+    if (!resp.ok) {
+      throw new ToolError(
+        `Desktop Hands bridge HTTP ${resp.status}: ${typeof parsed === 'string' ? parsed : JSON.stringify(parsed)}`,
+        endpoint,
+        ToolErrorCode.ExecutionFailed,
+      );
+    }
+    return parsed;
+  }
+
+  private async handleDesktopAct(args: Record<string, unknown>): Promise<unknown> {
+    this.validateArgs('desktop_act', args, {
+      kind: { type: 'string', required: true },
+      intent: { type: 'string', required: true },
+    });
+    return this.callDesktopBridge('/api/desktop/act', 'POST', { action: args });
   }
 
   /**

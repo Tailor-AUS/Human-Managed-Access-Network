@@ -29,11 +29,11 @@ If a change could weaken any gate, flag it.
 | Path | Runtime | Purpose |
 |---|---|---|
 | `packages/core/` | TS (libsodium, better-sqlite3) | SDK: crypto, vaults, audit, Signal client, bridge, messaging, delegation, payments, bots, authenticity |
-| `packages/mcp-server/` | TS (@modelcontextprotocol/sdk) | MCP server `hman-gate` for Claude Desktop integration |
+| `packages/mcp-server/` | TS (@modelcontextprotocol/sdk) | MCP server `hman-gate` for Claude Desktop integration (vault tools + gated Desktop Hands tools) |
 | `packages/shared/` | TS | Shared types |
-| `packages/python-bridge/` | Python 3.11+ (FastAPI) | Local HTTP bridge on `127.0.0.1:8765` — voice enrolment, speaker verification (Resemblyzer), gate state, sensors (`audio`, `eeg` via Bleak/Muse S Athena, `keystrokes`, `screen` via psutil) |
+| `packages/python-bridge/` | Python 3.11+ (FastAPI) | Local HTTP bridge on `127.0.0.1:8765` — voice enrolment, speaker verification (Resemblyzer), gate state, sensors (`audio`, `eeg`, `keystrokes`, `screen`), and **Desktop Hands** (`desktop_hands/` + `/api/desktop/*`: multi-monitor Windows observation, warm WinRT OCR, local RTX Whisper + Ollama sovereign loop, Gate 5 voice-bound commands, safety-gated Win32 actuation, hash-chained audit) |
 | `packages/bridge-relay-listener/` | .NET 9 | Outbound-only Azure Relay listener; exposes local bridge at `bridge.<domain>` with no inbound ports |
-| `apps/web-dashboard/` | React 18 + Vite + Tailwind | Member UI — TokenGate, Onboarding, Gates, Vaults, Subconscious, Memory, Audit |
+| `apps/web-dashboard/` | React 18 + Vite + Tailwind | Member UI — TokenGate, Onboarding, Subconscious, **Desktop Hands** (`/app/desktop`), Memory, Settings |
 | `infra/` | Bicep | SWA + Azure Relay + Key Vault + App Insights + DNS |
 | `ops/` | PowerShell | Deploy/launch scripts |
 
