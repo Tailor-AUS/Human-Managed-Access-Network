@@ -45,10 +45,14 @@ VK_MENU = 0x12
 VK_LMENU = 0xA4
 VK_RMENU = 0xA5
 VK_PAUSE = 0x13
+VK_CAPITAL = 0x14
+VK_NUMLOCK = 0x90
+VK_SCROLL = 0x91
 
 _CTRL_VKS = {VK_CONTROL, VK_LCONTROL, VK_RCONTROL}
 _ALT_VKS = {VK_MENU, VK_LMENU, VK_RMENU}
 _STOP_TRIGGER_VKS = {VK_PAUSE, VK_CANCEL}
+_NON_CONFLICT_LOCK_VKS = {VK_CAPITAL, VK_NUMLOCK, VK_SCROLL}
 
 
 class PhysicalInputMonitor:
@@ -241,6 +245,7 @@ class PhysicalInputMonitor:
         vk_code: int,
         flags: int,
         extra_info: int,
+        now_ns: int | None = None,
     ) -> str | None:
         """Pure keyboard event evaluator for global stop hotkey and physical key conflicts."""
         if extra_info == VISOR_EXTRA_INFO or (flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)):
@@ -251,6 +256,7 @@ class PhysicalInputMonitor:
         if not (is_down or is_up):
             return None
 
+        ts = time.perf_counter_ns() if now_ns is None else now_ns
         with self._lock:
             if is_down:
                 self._pressed_vks.add(vk_code)
@@ -258,15 +264,16 @@ class PhysicalInputMonitor:
                 self._pressed_vks.discard(vk_code)
             ctrl_held = bool(self._pressed_vks & _CTRL_VKS)
             alt_held = bool(self._pressed_vks & _ALT_VKS)
+            in_grace = ts < self._grace_until_ns
 
         if is_down and vk_code in _STOP_TRIGGER_VKS and ctrl_held and alt_held:
             reason = "Global emergency stop hotkey (Ctrl+Alt+Pause) pressed."
             self._fire_interrupt(reason, "global_stop_hotkey")
             return "global_stop_hotkey"
 
-        if is_down and self._is_automation_active():
-            # Ignore lone modifier touches if user is pressing Ctrl+Alt+Pause; fire on any other key
-            if vk_code not in (_CTRL_VKS | _ALT_VKS):
+        if is_down and not in_grace and self._is_automation_active():
+            # Ignore lone modifiers (Ctrl/Alt) and toggle lock keys (Caps/Num/Scroll Lock)
+            if vk_code not in (_CTRL_VKS | _ALT_VKS | _NON_CONFLICT_LOCK_VKS):
                 reason = (
                     f"Conflicting physical keyboard input (vk=0x{vk_code:02X}) detected; "
                     "interrupting automation and releasing holds."

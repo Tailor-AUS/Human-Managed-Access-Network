@@ -205,6 +205,17 @@ class DesktopAgentRunner:
             return self._state == "running" and self._thread is not None and self._thread.is_alive()
 
     @property
+    def is_actuating(self) -> bool:
+        """True only while the agent is actively injecting OS input (not merely waiting on AI inference)."""
+        with self._lock:
+            return (
+                self._state == "running"
+                and self._phase == "acting"
+                and self._thread is not None
+                and self._thread.is_alive()
+            )
+
+    @property
     def abort_event(self) -> threading.Event:
         return self._abort_event
 

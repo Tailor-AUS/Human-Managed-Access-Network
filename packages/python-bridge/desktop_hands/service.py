@@ -189,7 +189,14 @@ class DesktopHandsService:
         return readiness
 
     def _is_automation_active(self) -> bool:
-        return self.agent.is_running or self.ledger.has_holds()
+        if self.ledger.has_holds() or self.agent.is_actuating:
+            return True
+        if self.agent.is_running:
+            # Also treat multi-step driving right after our own synthetic pointer input as active
+            last_pos, last_ts_ns = self.executor.get_synthetic_cursor_state()
+            if last_pos is not None and (time.perf_counter_ns() - last_ts_ns) <= 1_800_000_000:
+                return True
+        return False
 
     def _handle_physical_interrupt(self, reason: str, _source: str) -> None:
         self.stop_and_release(reason=reason)

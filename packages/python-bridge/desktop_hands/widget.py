@@ -934,6 +934,7 @@ class HmanClippyWidget:
         cur_p = str(backend.get("provider") or "local_ollama")
         cur_m = str(backend.get("fast_action_model") or "")
         nxt = next_brain_preset(cur_p, cur_m)
+        self.brain_btn.configure(text=f"Brain: {nxt['label']}…")
         self._set_notice(f"Switching brain -> {nxt['label']}…", ttl_s=4.0)
 
         def _work() -> None:

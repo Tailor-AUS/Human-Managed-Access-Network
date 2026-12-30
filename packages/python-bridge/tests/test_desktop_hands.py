@@ -495,4 +495,42 @@ def test_clippy_widget_headless_helpers_and_multi_monitor_dock():
     )
 
 
+def test_physical_input_monitor_ignores_planning_phase_and_caps_lock_but_keeps_global_stop():
+    from desktop_hands.interrupt import (
+        PhysicalInputMonitor,
+        VK_CAPITAL,
+        VK_CONTROL,
+        VK_MENU,
+        VK_PAUSE,
+        WM_KEYDOWN,
+        WM_MOUSEMOVE,
+    )
+
+    events: list[tuple[str, str]] = []
+    actuating = {"flag": False}
+    mon = PhysicalInputMonitor(
+        on_interrupt=lambda r, s: events.append((r, s)),
+        is_automation_active=lambda: actuating["flag"],
+        get_synthetic_cursor=lambda: (None, 0),
+        physical_takeover_px=15,
+        planning_takeover_px=110,
+        cooldown_ms=50.0,
+    )
+
+    # 1. While AI is still reasoning (actuating=False), mouse moves & keys do NOT falsely abort
+    assert mon.handle_mouse_event(msg=WM_MOUSEMOVE, x=100, y=100, flags=0, extra_info=0) is None
+    assert mon.handle_mouse_event(msg=WM_MOUSEMOVE, x=500, y=500, flags=0, extra_info=0) is None
+    assert mon.handle_key_event(msg=WM_KEYDOWN, vk_code=0x41, flags=0, extra_info=0) is None
+
+    # 2. Global Ctrl+Alt+Pause ALWAYS fires immediately even while actuating=False
+    assert mon.handle_key_event(msg=WM_KEYDOWN, vk_code=VK_CONTROL, flags=0, extra_info=0) is None
+    assert mon.handle_key_event(msg=WM_KEYDOWN, vk_code=VK_MENU, flags=0, extra_info=0) is None
+    assert mon.handle_key_event(msg=WM_KEYDOWN, vk_code=VK_PAUSE, flags=0, extra_info=0) == "global_stop_hotkey"
+
+    # 3. Once actuating=True, Caps Lock (0x14) does NOT kill the task, while a real key DOES interrupt
+    actuating["flag"] = True
+    assert mon.handle_key_event(msg=WM_KEYDOWN, vk_code=VK_CAPITAL, flags=0, extra_info=0) is None
+    assert mon.handle_key_event(msg=WM_KEYDOWN, vk_code=0x41, flags=0, extra_info=0) == "physical_keyboard"
+
+
 
