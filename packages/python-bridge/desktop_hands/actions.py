@@ -59,6 +59,8 @@ class DesktopAction(BaseModel):
     end_y_norm: int | None = Field(default=None, ge=0, le=999)
     strokes: list[list[tuple[int, int]]] = Field(default_factory=list)
     shapes: list[Any] = Field(default_factory=list)
+    svg: str | None = None
+    draw_subject: str | None = None
     canvas_box: tuple[int, int, int, int] | None = None
     dx_px: int | None = None
     dy_px: int | None = None

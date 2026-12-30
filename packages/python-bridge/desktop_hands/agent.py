@@ -26,6 +26,7 @@ from desktop_hands.backends import (
     VisionActionBackendClient,
     _is_recently_warm_local,
     check_backend_readiness,
+    compose_svg_drawing_local,
     is_ollama_model_loaded,
     resolve_ollama_base_url,
 )
@@ -1265,6 +1266,46 @@ class DesktopAgentRunner:
                     if action is None:
                         self._finish_state(task_id, "paused", TaskStatus.PAUSED, "No executable action proposed.")
                         return
+
+                    # Stage 2: Focused local Gemma 4 SVG Artist for draw_subject (zero model swap!)
+                    if (
+                        action.kind == ActionKind.DRAW_PATH
+                        and action.draw_subject
+                        and not action.svg
+                        and not action.shapes
+                        and not action.strokes
+                    ):
+                        self._set_phase(
+                            "reasoning",
+                            f"Step {self._step_count + 1}: Composing SVG '{action.draw_subject[:32]}' via {model_label}…",
+                        )
+                        svg_text, svg_ms, svg_err = compose_svg_drawing_local(
+                            self._worker.config.models,
+                            action.draw_subject,
+                            abort_event=run_abort,
+                        )
+                        self._push_trace(
+                            "svg",
+                            step=self._step_count + 1,
+                            subject=action.draw_subject[:60],
+                            svg_ms=svg_ms,
+                            svg_len=len(svg_text),
+                            error=svg_err,
+                        )
+                        if not self._is_current_run(run_id, run_abort):
+                            return
+                        if svg_err or not svg_text:
+                            self._finish_state(
+                                task_id,
+                                "error",
+                                TaskStatus.PAUSED,
+                                f"SVG drawing failed: {svg_err or 'empty SVG'}",
+                                error=svg_err or "empty SVG",
+                            )
+                            return
+                        action = action.model_copy(update={"svg": svg_text})
+                        with self._lock:
+                            self._last_raw_model_output = svg_text[:320]
 
                     # Keep Paint drawing strictly below the top ribbon and inside the detected white canvas
                     paint_guard_box = fg_paint_canvas_box or (any_paint_win[1] if any_paint_win else None)

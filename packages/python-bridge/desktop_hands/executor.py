@@ -23,6 +23,7 @@ import subprocess
 import threading
 import time
 from typing import Any
+import xml.etree.ElementTree as ET
 
 from desktop_hands.actions import (
     ActionKind,
@@ -1238,6 +1239,301 @@ def rasterize_draw_shapes(
     return strokes
 
 
+def _sample_svg_quad(
+    p0: tuple[float, float], p1: tuple[float, float], p2: tuple[float, float], steps: int = 12
+) -> list[tuple[float, float]]:
+    pts: list[tuple[float, float]] = []
+    for i in range(1, steps + 1):
+        t = i / steps
+        mt = 1.0 - t
+        pts.append(
+            (
+                mt * mt * p0[0] + 2.0 * mt * t * p1[0] + t * t * p2[0],
+                mt * mt * p0[1] + 2.0 * mt * t * p1[1] + t * t * p2[1],
+            )
+        )
+    return pts
+
+
+def _sample_svg_cubic(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    p3: tuple[float, float],
+    steps: int = 14,
+) -> list[tuple[float, float]]:
+    pts: list[tuple[float, float]] = []
+    for i in range(1, steps + 1):
+        t = i / steps
+        mt = 1.0 - t
+        pts.append(
+            (
+                mt**3 * p0[0] + 3.0 * mt**2 * t * p1[0] + 3.0 * mt * t**2 * p2[0] + t**3 * p3[0],
+                mt**3 * p0[1] + 3.0 * mt**2 * t * p1[1] + 3.0 * mt * t**2 * p2[1] + t**3 * p3[1],
+            )
+        )
+    return pts
+
+
+def _parse_svg_path_d(d: str) -> list[list[tuple[float, float]]]:
+    """Parse SVG path `d` attribute (M/L/H/V/Q/C/T/S/A/Z) into float coordinate strokes."""
+    tokens = re.findall(r"[MmLlHhVvQqCcTtSsAaZz]|[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?", d or "")
+    strokes: list[list[tuple[float, float]]] = []
+    cur: list[tuple[float, float]] = []
+    cx, cy = 0.0, 0.0
+    sx, sy = 0.0, 0.0
+    last_ctrl: tuple[float, float] | None = None
+    cmd = ""
+    i = 0
+
+    def _f() -> float:
+        nonlocal i
+        v = float(tokens[i])
+        i += 1
+        return v
+
+    while i < len(tokens):
+        if re.match(r"^[A-Za-z]$", tokens[i]):
+            cmd = tokens[i]
+            i += 1
+            if cmd in ("Z", "z"):
+                if cur:
+                    cur.append((sx, sy))
+                    cx, cy = sx, sy
+                last_ctrl = None
+            continue
+        if not cmd:
+            break
+        try:
+            if cmd in ("M", "m"):
+                x, y = _f(), _f()
+                if cmd == "m":
+                    x += cx
+                    y += cy
+                if len(cur) >= 2:
+                    strokes.append(cur)
+                cur = [(x, y)]
+                cx, cy = x, y
+                sx, sy = x, y
+                last_ctrl = None
+                cmd = "L" if cmd == "M" else "l"
+            elif cmd in ("L", "l"):
+                x, y = _f(), _f()
+                if cmd == "l":
+                    x += cx
+                    y += cy
+                if not cur:
+                    cur = [(cx, cy)]
+                cur.append((x, y))
+                cx, cy = x, y
+                last_ctrl = None
+            elif cmd in ("H", "h"):
+                x = _f()
+                if cmd == "h":
+                    x += cx
+                if not cur:
+                    cur = [(cx, cy)]
+                cur.append((x, cy))
+                cx = x
+                last_ctrl = None
+            elif cmd in ("V", "v"):
+                y = _f()
+                if cmd == "v":
+                    y += cy
+                if not cur:
+                    cur = [(cx, cy)]
+                cur.append((cx, y))
+                cy = y
+                last_ctrl = None
+            elif cmd in ("Q", "q"):
+                x1, y1, x2, y2 = _f(), _f(), _f(), _f()
+                if cmd == "q":
+                    x1, y1, x2, y2 = cx + x1, cy + y1, cx + x2, cy + y2
+                if not cur:
+                    cur = [(cx, cy)]
+                cur.extend(_sample_svg_quad((cx, cy), (x1, y1), (x2, y2)))
+                last_ctrl = (x1, y1)
+                cx, cy = x2, y2
+            elif cmd in ("T", "t"):
+                x2, y2 = _f(), _f()
+                if cmd == "t":
+                    x2, y2 = cx + x2, cy + y2
+                rx1, ry1 = (2 * cx - last_ctrl[0], 2 * cy - last_ctrl[1]) if last_ctrl else (cx, cy)
+                if not cur:
+                    cur = [(cx, cy)]
+                cur.extend(_sample_svg_quad((cx, cy), (rx1, ry1), (x2, y2)))
+                last_ctrl = (rx1, ry1)
+                cx, cy = x2, y2
+            elif cmd in ("C", "c"):
+                x1, y1, x2, y2, x3, y3 = _f(), _f(), _f(), _f(), _f(), _f()
+                if cmd == "c":
+                    x1, y1, x2, y2, x3, y3 = cx + x1, cy + y1, cx + x2, cy + y2, cx + x3, cy + y3
+                if not cur:
+                    cur = [(cx, cy)]
+                cur.extend(_sample_svg_cubic((cx, cy), (x1, y1), (x2, y2), (x3, y3)))
+                last_ctrl = (x2, y2)
+                cx, cy = x3, y3
+            elif cmd in ("S", "s"):
+                x2, y2, x3, y3 = _f(), _f(), _f(), _f()
+                if cmd == "s":
+                    x2, y2, x3, y3 = cx + x2, cy + y2, cx + x3, cy + y3
+                rx1, ry1 = (2 * cx - last_ctrl[0], 2 * cy - last_ctrl[1]) if last_ctrl else (cx, cy)
+                if not cur:
+                    cur = [(cx, cy)]
+                cur.extend(_sample_svg_cubic((cx, cy), (rx1, ry1), (x2, y2), (x3, y3)))
+                last_ctrl = (x2, y2)
+                cx, cy = x3, y3
+            elif cmd in ("A", "a"):
+                rx, ry, _rot, _large, sweep, x2, y2 = _f(), _f(), _f(), _f(), _f(), _f(), _f()
+                if cmd == "a":
+                    x2, y2 = cx + x2, cy + y2
+                if not cur:
+                    cur = [(cx, cy)]
+                mx, my = (cx + x2) / 2.0, (cy + y2) / 2.0
+                dx, dy = x2 - cx, y2 - cy
+                dist = max(1e-3, math.hypot(dx, dy))
+                bulge = min(max(abs(rx), abs(ry), dist * 0.35), dist * 0.85) * (1.0 if sweep > 0 else -1.0)
+                nx, ny = -dy / dist, dx / dist
+                cur.extend(_sample_svg_quad((cx, cy), (mx + nx * bulge, my + ny * bulge), (x2, y2)))
+                last_ctrl = None
+                cx, cy = x2, y2
+            else:
+                i += 1
+        except (IndexError, ValueError):
+            break
+    if len(cur) >= 2:
+        strokes.append(cur)
+    return strokes
+
+
+def parse_svg_to_px_strokes(
+    svg_text: str,
+    monitor: Any,
+    *,
+    canvas_box: tuple[int, int, int, int] | None = None,
+) -> list[list[tuple[int, int]]]:
+    """Parse an <svg viewBox="..."> line drawing into physical pixel strokes inside canvas_box.
+
+    Pure Python (xml.etree.ElementTree + regex fallback for partially truncated tags).
+    Preserves true 1:1 pixel aspect ratio even on 3440x1440 ultrawide monitors.
+    """
+    text = (svg_text or "").strip()
+    if not text:
+        return []
+
+    vb = (0.0, 0.0, 100.0, 100.0)
+    vb_m = re.search(r'viewBox\s*=\s*["\']([^"\']+)["\']', text, flags=re.IGNORECASE)
+    if vb_m:
+        nums = [float(x) for x in re.findall(r"[-+]?(?:\d*\.\d+|\d+)", vb_m.group(1))]
+        if len(nums) == 4 and nums[2] > 0 and nums[3] > 0:
+            vb = (nums[0], nums[1], nums[2], nums[3])
+
+    elements: list[tuple[str, dict[str, str]]] = []
+    svg_m = re.search(r"<svg\b[^>]*>.*?</svg>", text, flags=re.DOTALL | re.IGNORECASE)
+    if svg_m:
+        try:
+            root = ET.fromstring(svg_m.group(0))
+            for el in root.iter():
+                tag = el.tag.split("}")[-1].lower()
+                if tag in ("circle", "ellipse", "rect", "line", "polygon", "polyline", "path"):
+                    elements.append((tag, dict(el.attrib)))
+        except Exception:
+            elements = []
+
+    if not elements:
+        # Regex recovery if the SVG closing tag or an attribute was truncated
+        for tag_m in re.finditer(
+            r"<(circle|ellipse|rect|line|polygon|polyline|path)\b([^>]*?)/?>",
+            text,
+            flags=re.IGNORECASE | re.DOTALL,
+        ):
+            tag = tag_m.group(1).lower()
+            attr_str = tag_m.group(2)
+            attrs = {
+                k.lower(): v
+                for k, v in re.findall(r'([a-zA-Z0-9_-]+)\s*=\s*["\']([^"\']*)["\']', attr_str)
+            }
+            if attrs:
+                elements.append((tag, attrs))
+
+    raw_strokes: list[list[tuple[float, float]]] = []
+    for tag, a in elements[:32]:
+        try:
+            if tag == "circle":
+                cx, cy, r = float(a.get("cx", 50)), float(a.get("cy", 50)), float(a.get("r", 10))
+                if r > 0:
+                    n = 28 if r >= 8 else 14
+                    raw_strokes.append(
+                        [
+                            (cx + r * math.cos(2.0 * math.pi * k / n), cy + r * math.sin(2.0 * math.pi * k / n))
+                            for k in range(n + 1)
+                        ]
+                    )
+            elif tag == "ellipse":
+                cx, cy = float(a.get("cx", 50)), float(a.get("cy", 50))
+                rx, ry = float(a.get("rx", 10)), float(a.get("ry", 10))
+                if rx > 0 and ry > 0:
+                    raw_strokes.append(
+                        [
+                            (cx + rx * math.cos(2.0 * math.pi * k / 28), cy + ry * math.sin(2.0 * math.pi * k / 28))
+                            for k in range(29)
+                        ]
+                    )
+            elif tag == "rect":
+                x, y = float(a.get("x", 0)), float(a.get("y", 0))
+                w, h = float(a.get("width", 0)), float(a.get("height", 0))
+                if w > 0 and h > 0:
+                    raw_strokes.append([(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)])
+            elif tag == "line":
+                raw_strokes.append(
+                    [(float(a.get("x1", 0)), float(a.get("y1", 0))), (float(a.get("x2", 0)), float(a.get("y2", 0)))]
+                )
+            elif tag in ("polygon", "polyline"):
+                nums = [float(x) for x in re.findall(r"[-+]?(?:\d*\.\d+|\d+)", a.get("points", ""))]
+                pts = [(nums[k], nums[k + 1]) for k in range(0, len(nums) - 1, 2)]
+                if len(pts) >= 2:
+                    if tag == "polygon":
+                        pts.append(pts[0])
+                    raw_strokes.append(pts)
+            elif tag == "path":
+                raw_strokes.extend(_parse_svg_path_d(a.get("d", "")))
+        except Exception:
+            continue
+
+    if not raw_strokes:
+        return []
+
+    if canvas_box is not None:
+        bx1, by1 = normalized_to_monitor_px(monitor, canvas_box[0], canvas_box[1])
+        bx2, by2 = normalized_to_monitor_px(monitor, canvas_box[2], canvas_box[3])
+        if bx2 < bx1:
+            bx1, bx2 = bx2, bx1
+        if by2 < by1:
+            by1, by2 = by2, by1
+    else:
+        bx1, by1 = monitor.bounds.left, monitor.bounds.top
+        bx2, by2 = monitor.bounds.right - 1, monitor.bounds.bottom - 1
+
+    bw = max(16.0, float(bx2 - bx1))
+    bh = max(16.0, float(by2 - by1))
+    vx, vy, vw, vh = vb
+    scale = min((bw * 0.90) / max(1.0, vw), (bh * 0.90) / max(1.0, vh))
+    ox = (bx1 + bx2) / 2.0 - (vw * scale) / 2.0
+    oy = (by1 + by2) / 2.0 - (vh * scale) / 2.0
+
+    px_strokes: list[list[tuple[int, int]]] = []
+    for st in raw_strokes[:32]:
+        mapped: list[tuple[int, int]] = []
+        for x, y in st:
+            px = max(bx1, min(bx2, round(ox + (x - vx) * scale)))
+            py = max(by1, min(by2, round(oy + (y - vy) * scale)))
+            if not mapped or mapped[-1] != (px, py):
+                mapped.append((px, py))
+        if len(mapped) >= 2:
+            px_strokes.append(mapped)
+    return px_strokes
+
+
 class Win32InputExecutor:
     """Executes discrete DesktopActions via documented Win32 SendInput with conflict guard."""
 
@@ -1435,6 +1731,10 @@ class Win32InputExecutor:
         elif kind == ActionKind.DRAW_PATH:
             mon = _resolve_monitor_safe(topology, action.monitor_id)
             px_strokes: list[list[tuple[int, int]]] = []
+            if action.svg:
+                px_strokes.extend(
+                    parse_svg_to_px_strokes(action.svg, mon, canvas_box=action.canvas_box)
+                )
             if action.shapes:
                 px_strokes.extend(
                     rasterize_draw_shapes(action.shapes, mon, canvas_box=action.canvas_box)
@@ -1452,11 +1752,11 @@ class Win32InputExecutor:
                 if pts:
                     px_strokes.append(pts)
             if not px_strokes:
-                raise ValueError("draw_path requires non-empty strokes or shapes")
+                raise ValueError("draw_path requires non-empty svg, strokes, or shapes")
             down_f, up_f, data = _button_flags(action.button)
             interrupted_mid_draw = False
             sent_total = 0
-            for pts in px_strokes[:24]:
+            for pts in px_strokes[:32]:
                 if not pts:
                     continue
                 if abort_event is not None and abort_event.is_set():

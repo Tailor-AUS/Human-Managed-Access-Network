@@ -795,6 +795,60 @@ def test_extract_json_repairs_stray_extra_closing_bracket():
     assert len(parsed["shapes"]) == 2
 
 
+def test_svg_artist_parser_and_draw_subject_translation():
+    """Verify SVG line-art parser (circle/polygon/path/line/truncated) & ultrawide true aspect."""
+    from desktop_hands.actions import ActionKind
+    from desktop_hands.backends import translate_computer_use_call
+    from desktop_hands.coordinates import MonitorInfo, Rect
+    from desktop_hands.executor import parse_svg_to_px_strokes
+
+    prop = translate_computer_use_call(
+        "draw_subject",
+        {
+            "monitor_id": "DISPLAY2",
+            "box": [245, 383, 948, 902],
+            "subject": "a cute cat",
+            "intent": "Draw a cat in Paint",
+        },
+    )
+    assert prop.control == "action"
+    assert prop.action is not None
+    assert prop.action.kind == ActionKind.DRAW_PATH
+    assert prop.action.draw_subject == "a cute cat"
+    assert prop.action.canvas_box == (245, 383, 948, 902)
+
+    svg = (
+        '<svg viewBox="0 0 100 100" stroke="black" fill="none">'
+        '<circle cx="50" cy="45" r="22"/>'
+        '<polygon points="32,30 28,12 44,24"/>'
+        '<polygon points="68,30 72,12 56,24"/>'
+        '<circle cx="42" cy="42" r="3"/>'
+        '<circle cx="58" cy="42" r="3"/>'
+        '<path d="M 42 54 Q 50 62 58 54"/>'
+        '<line x1="28" y1="48" x2="12" y2="46"/>'
+        '<line x1="72" y1="48" x2="88" y2="46"/>'
+        "</svg>"
+    )
+    mon = MonitorInfo("DISPLAY2", r"\\.\DISPLAY2", False, Rect(0, -1440, 3440, 1440), Rect(0, -1440, 3440, 1400))
+    strokes = parse_svg_to_px_strokes(svg, mon, canvas_box=(245, 383, 948, 902))
+    assert len(strokes) == 8
+
+    # Head circle stays round in true pixels on 3440x1440 ultrawide & strictly inside Paint canvas
+    xs = [p[0] for p in strokes[0]]
+    ys = [p[1] for p in strokes[0]]
+    assert abs((max(xs) - min(xs)) - (max(ys) - min(ys))) <= 4
+    for st in strokes:
+        for px, py in st:
+            assert 840 <= px <= 3270
+            assert -890 <= py <= -135
+
+    # Truncated SVG without closing </svg> still recovers complete elements gracefully
+    truncated = '<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="20"/><line x1="10" y1="10" x2="90" y2="90"/><path d="M 10'
+    rec_strokes = parse_svg_to_px_strokes(truncated, mon, canvas_box=(245, 383, 948, 902))
+    assert len(rec_strokes) == 2
+
+
+
 
 
 

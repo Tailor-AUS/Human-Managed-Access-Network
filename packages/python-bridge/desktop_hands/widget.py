@@ -269,6 +269,11 @@ def format_debug_drawer_text(debug_snap: dict[str, Any] | None, *, extra_notes: 
                 lines.append(
                     f"  [{clk}] llm s{ev.get('step')} {ev.get('model')} {ev.get('infer_ms')}ms -> {ev.get('action')}{err}"
                 )
+            elif k == "svg":
+                err = f" ERR={ev.get('error')}" if ev.get("error") else ""
+                lines.append(
+                    f"  [{clk}] svg s{ev.get('step')} '{ev.get('subject')}' {ev.get('svg_ms')}ms ({ev.get('svg_len')}ch){err}"
+                )
             elif k == "act":
                 lines.append(
                     f"  [{clk}] act s{ev.get('step')} {ev.get('action_kind') or ev.get('kind')} {ev.get('status')} "

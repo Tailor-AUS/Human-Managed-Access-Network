@@ -1147,6 +1147,42 @@ def translate_computer_use_call(
         )
         return AgentProposal(control="action", action=action, message=intent, monitor_id=mon, call_id=call_id, call_name=fn)
 
+    if fn in ("draw_subject", "draw_svg"):
+        subject = str(args.get("subject") or args.get("description") or intent or "").strip()
+        svg_str = str(args.get("svg") or "").strip() or None
+        raw_box = args.get("box") or args.get("canvas_box")
+        parsed_box_s: tuple[int, int, int, int] | None = None
+        if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+            parsed_box_s = (
+                _clamp_norm(raw_box[0]),
+                _clamp_norm(raw_box[1]),
+                _clamp_norm(raw_box[2]),
+                _clamp_norm(raw_box[3]),
+            )
+        if not subject and not svg_str:
+            return AgentProposal(
+                control="yield",
+                message="draw_subject had no subject or svg; yielding to user.",
+                monitor_id=mon,
+                call_id=call_id,
+                call_name=fn,
+            )
+        anchor_x = (parsed_box_s[0] + parsed_box_s[2]) // 2 if parsed_box_s else 500
+        anchor_y = (parsed_box_s[1] + parsed_box_s[3]) // 2 if parsed_box_s else 500
+        action = DesktopAction(
+            kind=ActionKind.DRAW_PATH,
+            intent=intent or f"Draw {subject}",
+            monitor_id=mon,
+            x_norm=anchor_x,
+            y_norm=anchor_y,
+            svg=svg_str,
+            draw_subject=subject or None,
+            canvas_box=parsed_box_s,
+            button=str(args.get("button") or "left"),  # type: ignore[arg-type]
+            model_safety_decision=safety,  # type: ignore[arg-type]
+        )
+        return AgentProposal(control="action", action=action, message=action.intent, monitor_id=mon, call_id=call_id, call_name=fn)
+
     if fn in ("draw_path", "draw_strokes", "draw"):
         raw_strokes = args.get("strokes") or args.get("paths") or []
         parsed_strokes: list[list[tuple[int, int]]] = []
@@ -1161,6 +1197,8 @@ def translate_computer_use_call(
                         parsed_strokes.append(pts)
         raw_shapes = args.get("shapes") or []
         parsed_shapes = [s for s in raw_shapes[:20] if isinstance(s, (list, tuple, dict))] if isinstance(raw_shapes, list) else []
+        svg_str = str(args.get("svg") or "").strip() or None
+        subject = str(args.get("subject") or "").strip() or None
         raw_box = args.get("box") or args.get("canvas_box")
         parsed_box: tuple[int, int, int, int] | None = None
         if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
@@ -1170,10 +1208,10 @@ def translate_computer_use_call(
                 _clamp_norm(raw_box[2]),
                 _clamp_norm(raw_box[3]),
             )
-        if not parsed_strokes and not parsed_shapes:
+        if not parsed_strokes and not parsed_shapes and not svg_str and not subject:
             return AgentProposal(
                 control="yield",
-                message="draw_path had no valid strokes or shapes; yielding to user.",
+                message="draw_path had no valid strokes, shapes, or svg; yielding to user.",
                 monitor_id=mon,
                 call_id=call_id,
                 call_name=fn,
@@ -1193,6 +1231,8 @@ def translate_computer_use_call(
             y_norm=anchor_y,
             strokes=parsed_strokes,
             shapes=parsed_shapes,
+            svg=svg_str,
+            draw_subject=subject,
             canvas_box=parsed_box,
             button=str(args.get("button") or "left"),  # type: ignore[arg-type]
             model_safety_decision=safety,  # type: ignore[arg-type]
@@ -1348,6 +1388,7 @@ _VISION_SYSTEM_PROMPT: str = "\n".join(
         '  {"action":"launch_app","app_name":"<exact from APPS>","intent":"..."}',
         '  {"action":"click|double_click|right_click|move|mouse_down|mouse_up","monitor_id":"DISPLAY1|DISPLAY2","x":0..999,"y":0..999,"intent":"..."}',
         '  {"action":"drag_and_drop","monitor_id":"DISPLAY1|DISPLAY2","start_x":0..999,"start_y":0..999,"end_x":0..999,"end_y":0..999,"intent":"..."}',
+        '  {"action":"draw_subject","monitor_id":"DISPLAY1|DISPLAY2","box":[x1,y1,x2,y2],"subject":"<detailed subject to draw>","intent":"Draw ..."}',
         '  {"action":"draw_path","monitor_id":"DISPLAY1|DISPLAY2","box":[x1,y1,x2,y2],"shapes":[["circle",cx,cy,r],["oval",cx,cy,rx,ry],["arc",cx,cy,r,start_deg,end_deg],["rect",x1,y1,x2,y2],["line",x1,y1,x2,y2],["poly",x1,y1,x2,y2,...]],"intent":"..."}',
         '  {"action":"type_text","text":"...","press_enter":false,"intent":"..."}',
         '  {"action":"press_key|key_down|key_up","key":"win|enter|esc|tab|backspace","intent":"..."}',
@@ -1363,7 +1404,7 @@ _VISION_SYSTEM_PROMPT: str = "\n".join(
         "- Highlight/point/show WITHOUT clicking -> ALWAYS annotate_screen with tight box_norm (e.g. taskbar box_norm=[0,965,999,999]); NEVER click.",
         "- Open/launch/switch app -> emit launch_app with exact name from APPS (or click window center if open; if unlisted, press_key win then type_text with press_enter=true when start_menu_open=True). Never emit done until the app is visibly open/foreground.",
         "- Clicking inside FOREGROUND app: use exact OCR @(x,y) coords when available, strictly inside window_box=[x1,y1,x2,y2]. Never click a neighbouring window.",
-        "- Drawing in Paint: emit draw_path with monitor_id, box=<Paint canvas_box>, and varied shapes in 0..100 square coords (x=0 left..100 right, y=0 top..100 bottom; arc angles: 0=right, 90=down/smile 20..160, 180=left, 270=up/frown 200..340). Compose distinct anatomical/structural parts for the exact requested subject (NEVER emit numbers >100 inside shapes or repeat identical circles in a row). If RECENT STEPS shows draw_path -> executed, IMMEDIATELY emit done!",
+        "- Drawing in Paint: ALWAYS emit draw_subject with monitor_id, box=<Paint canvas_box>, and subject=<what to draw> (this runs the local Gemma 4 SVG artist for crisp recognizable drawings!). If RECENT STEPS shows draw_path -> executed, IMMEDIATELY emit done!",
         "- Never bypass UAC, Bitdefender, Windows Security, or password managers -> yield_to_user.",
         "- If RECENT STEPS says previous action caused no screen change, try a different target, hotkey, or request_high_res_crop.",
     ]
@@ -1594,6 +1635,91 @@ def _build_json_vision_prompt(
         crop_norm_box=crop_norm_box,
     )
     return f"{_VISION_SYSTEM_PROMPT}\n\n{user_part}"
+
+
+_SVG_ARTIST_SYSTEM_PROMPT: str = (
+    'You are an expert minimalist SVG line-art artist. Keep internal thinking concise (< 100 words), '
+    'then output ONLY a single compact <svg viewBox="0 0 100 100" stroke="black" fill="none">...</svg> '
+    "(NO markdown fences, NO XML comments, NO explanation, NO fill/stroke attributes on child tags).\n"
+    "Rules:\n"
+    "- Compose 8-15 separate recognizable geometric parts (<circle>, <ellipse>, <polygon>, <rect>, <line>, <path>) centered inside 10..90.\n"
+    "- Always include clear recognizable anatomical/structural details (head, ears, eyes, nose, mouth, whiskers, body, arms, legs, tail, roof, door, windows) cleanly connected together.\n"
+    "- Never draw a single empty silhouette or repeat identical circles in a row."
+)
+
+
+def compose_svg_drawing_local(
+    routing: ModelRoutingConfig,
+    subject: str,
+    *,
+    abort_event: threading.Event | None = None,
+    timeout_s: float = 25.0,
+) -> tuple[str, float, str | None]:
+    """Use the already-warm local Gemma 4 model in focused thinking mode to compose clean SVG line art.
+
+    Returns (svg_text, compose_ms, error_or_none). Runs 100% locally on loopback Ollama with
+    zero model swaps and instant abort_event cancellation.
+    """
+    t0 = time.perf_counter_ns()
+    endpoint = resolve_ollama_base_url(routing.custom_base_url)
+    model = (routing.fast_action_model or "").strip()
+    if not model or model.lower().startswith("gemini-"):
+        detected = detect_ollama_vision_models(endpoint)
+        model = detected[0] if detected else "gemma4:latest"
+    try:
+        client = _get_http_client(endpoint)
+        content_chunks: list[str] = []
+        think_chunks: list[str] = []
+        with client.stream(
+            "POST",
+            f"{endpoint}/api/chat",
+            json={
+                "model": model,
+                "stream": True,
+                "think": True,
+                "keep_alive": "60m",
+                "options": {
+                    "temperature": 0.2,
+                    "num_predict": 1400,
+                    "num_ctx": _OLLAMA_LOCAL_NUM_CTX,
+                },
+                "messages": [
+                    {"role": "system", "content": _SVG_ARTIST_SYSTEM_PROMPT},
+                    {"role": "user", "content": f"Draw {subject.strip()} as clean minimalist SVG line art."},
+                ],
+            },
+            timeout=timeout_s,
+        ) as resp:
+            if resp.status_code != 200:
+                body = resp.read().decode("utf-8", errors="replace")[:160]
+                return "", round((time.perf_counter_ns() - t0) / 1e6, 1), f"Ollama HTTP {resp.status_code}: {body}"
+            for line in resp.iter_lines():
+                if abort_event is not None and abort_event.is_set():
+                    return "", round((time.perf_counter_ns() - t0) / 1e6, 1), "Aborted by user."
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                msg = obj.get("message") or {}
+                if msg.get("content"):
+                    content_chunks.append(str(msg["content"]))
+                if msg.get("thinking"):
+                    think_chunks.append(str(msg["thinking"]))
+                if obj.get("done"):
+                    break
+        compose_ms = round((time.perf_counter_ns() - t0) / 1e6, 1)
+        with _PREWARM_LOCK:
+            _PREWARMED_AT[(endpoint, model)] = time.monotonic()
+        raw_content = "".join(content_chunks).strip()
+        raw_think = "".join(think_chunks).strip()
+        svg_src = raw_content if "<svg" in raw_content.lower() else raw_think
+        if "<svg" not in svg_src.lower():
+            return "", compose_ms, f"Local SVG artist returned no <svg> tag: {(raw_content or raw_think)[:140]}"
+        return svg_src, compose_ms, None
+    except Exception as exc:
+        return "", round((time.perf_counter_ns() - t0) / 1e6, 1), f"SVG compose error: {exc}"
 
 
 class VisionActionBackendClient:
