@@ -1136,6 +1136,7 @@ def rasterize_draw_shapes(
         return []
 
     use_viewbox = canvas_box is not None and max_coord <= 100.5
+    use_norm_in_box = canvas_box is not None and not use_viewbox and max_coord <= 1000.0
     if canvas_box is not None:
         bx1, by1 = normalized_to_monitor_px(monitor, canvas_box[0], canvas_box[1])
         bx2, by2 = normalized_to_monitor_px(monitor, canvas_box[2], canvas_box[3])
@@ -1164,15 +1165,22 @@ def rasterize_draw_shapes(
             px = round(ox + (max(0.0, min(100.0, u)) / 100.0) * side)
             py = round(oy + (max(0.0, min(100.0, v)) / 100.0) * side)
             return _clamp_px(px, py)
+        if use_norm_in_box:
+            # Model emitted 0..999 coords while targeting a canvas_box: map proportionally inside canvas_box
+            # instead of clamping y < box.top flat against the upper edge.
+            px = round(ox + (max(0.0, min(999.0, u)) / 999.0) * side)
+            py = round(oy + (max(0.0, min(999.0, v)) / 999.0) * side)
+            return _clamp_px(px, py)
         px, py = normalized_to_monitor_px(monitor, max(0.0, min(999.0, u)), max(0.0, min(999.0, v)))
         return _clamp_px(px, py)
 
     aspect = monitor.bounds.height / float(max(1, monitor.bounds.width))
+    uniform_box = use_viewbox or use_norm_in_box
     strokes: list[list[tuple[int, int]]] = []
     for kind, v in parsed_items:
         if kind == "circle" and len(v) >= 3:
             cx, cy, r = v[0], v[1], max(1.0, v[2])
-            rx = r if use_viewbox else (r * aspect)
+            rx = r if uniform_box else (r * aspect)
             ry = r
             steps = 28 if r >= 12 else 14
             strokes.append(
@@ -1198,7 +1206,7 @@ def rasterize_draw_shapes(
             )
         elif kind == "arc" and len(v) >= 5:
             cx, cy, r, a0, a1 = v[0], v[1], max(1.0, v[2]), v[3], v[4]
-            rx = r if use_viewbox else (r * aspect)
+            rx = r if uniform_box else (r * aspect)
             ry = r
             steps = 18
             strokes.append(

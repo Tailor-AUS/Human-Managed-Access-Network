@@ -1198,11 +1198,11 @@ class DesktopHandsService:
         ollama_probe_ms = 0.0
         ollama_err: str | None = None
         try:
-            import httpx
+            from desktop_hands.backends import _get_http_client
 
             p0 = time.perf_counter_ns()
-            with httpx.Client(trust_env=False, timeout=1.0) as client:
-                r = client.get(f"{ollama_url}/api/ps")
+            client = _get_http_client(ollama_url)
+            r = client.get(f"{ollama_url}/api/ps", timeout=1.0)
             ollama_probe_ms = round((time.perf_counter_ns() - p0) / 1e6, 1)
             if r.status_code == 200:
                 for item in r.json().get("models") or []:
