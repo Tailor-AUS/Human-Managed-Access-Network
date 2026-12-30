@@ -459,6 +459,20 @@ export function DesktopHandsPage() {
             <Pause className="h-3.5 w-3.5" /> Pause
           </button>
         )}
+        {(state?.agent?.state === 'paused' || state?.agent?.state === 'interrupted') && (
+          <button
+            type="button"
+            onClick={() =>
+              void hman.desktopTaskControl('resume', state.active_task?.task_id).then((r) => {
+                setState(r.state)
+                setNotice('Resumed')
+              })
+            }
+            className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-3 py-2 text-xs font-semibold text-black hover:bg-amber-400"
+          >
+            <Play className="h-3.5 w-3.5" /> Resume
+          </button>
+        )}
       </form>
 
       {/* Main Split Grid */}

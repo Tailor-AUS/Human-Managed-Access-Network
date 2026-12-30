@@ -235,3 +235,51 @@ def test_fastapi_desktop_router_and_bearer_auth_protection(isolated_desktop_serv
         assert vc["transcript"] == ""
     finally:
         desktop_api.set_service_for_testing(None)
+
+
+def test_start_menu_focus_restored_after_chrome_approval(isolated_desktop_service, monkeypatch):
+    from desktop_hands.actions import ActionKind, DesktopAction
+    from desktop_hands.policy import ForegroundContext
+    from desktop_hands.service import PendingConfirmation
+
+    svc, _pings, _tmp = isolated_desktop_service
+    svc.armed_mode = "confirm_each"
+
+    # Simulate clicking Approve in Chrome which dismissed Start Menu (SearchHost.exe -> chrome.exe)
+    fg_state = {"proc": "chrome.exe", "title": ".HMAN — Google Chrome"}
+
+    def _fake_fg():
+        return ForegroundContext(hwnd=100, pid=100, process_name=fg_state["proc"], window_title=fg_state["title"]), 0.1
+
+    monkeypatch.setattr("desktop_hands.service.inspect_foreground_window", _fake_fg)
+    reopened_keys: list[str] = []
+
+    def _fake_exec(action, _topo, **_kw):
+        if action.kind == ActionKind.KEY_PRESS and action.key == "win":
+            reopened_keys.append("win")
+            fg_state["proc"] = "SearchHost.exe"
+            fg_state["title"] = "Search"
+        return type("Res", (), {"executed": True, "interrupted": False, "elapsed_ms": 1.0, "detail": "ok", "target_px": None})()
+
+    monkeypatch.setattr(svc.executor, "execute", _fake_exec)
+
+    pending = PendingConfirmation(
+        confirmation_id="conf_start1",
+        task_id=None,
+        action=DesktopAction(
+            kind=ActionKind.TYPE_TEXT,
+            text="notepad",
+            intent="Search for notepad",
+            expected_process="SearchHost.exe",
+        ),
+        reason="Confirm each",
+        rule_id="confirm_each_mode",
+        target_process="SearchHost.exe",
+        target_title="Search",
+        created_at=0.0,
+        target_hwnd=555,
+    )
+    svc._restore_window_focus_if_needed(pending)
+    assert reopened_keys == ["win"]
+    assert fg_state["proc"] == "SearchHost.exe"
+

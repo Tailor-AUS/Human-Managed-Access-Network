@@ -813,6 +813,75 @@ class DesktopHandsService:
             "latency_ms": lat,
         }
 
+    _DASHBOARD_HOST_PROCESSES = frozenset(
+        {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "antigravity.exe"}
+    )
+    _START_MENU_PROCESSES = frozenset(
+        {"searchhost.exe", "startmenuexperiencehost.exe", "searchapp.exe"}
+    )
+
+    def _restore_window_focus_if_needed(self, pending: PendingConfirmation) -> None:
+        """Restore target window focus if clicking Approve in the dashboard stole focus.
+
+        Special case: clicking Chrome/Edge/Antigravity auto-dismisses the Windows Start Menu
+        (`SearchHost.exe`). When the member just approved typing/pressing a key into Start,
+        re-open Start (`Win`) and verify `SearchHost.exe` is foreground again before executing
+        so focus verification stays 100% intact and keystrokes never leak into Chrome.
+        """
+        if pending.action.kind not in (
+            ActionKind.TYPE_TEXT,
+            ActionKind.KEY_PRESS,
+            ActionKind.KEY_DOWN,
+            ActionKind.HOTKEY,
+        ):
+            return
+        if pending.action.x_norm is not None and pending.action.y_norm is not None:
+            return
+
+        target_proc = (pending.target_process or "").lower()
+        fg_now, _ = inspect_foreground_window()
+        fg_proc = (fg_now.process_name or "").lower()
+
+        if target_proc in self._START_MENU_PROCESSES:
+            if fg_proc in self._START_MENU_PROCESSES:
+                return
+            if fg_proc not in self._DASHBOARD_HOST_PROCESSES:
+                return
+            # Re-open Start menu dismissed by clicking Approve, then wait for SearchHost focus
+            topo = self._refresh_topology()
+            self.executor.execute(
+                DesktopAction(kind=ActionKind.KEY_PRESS, key="win", intent="Re-open Start menu after approval"),
+                topo,
+                dry_run=False,
+                check_conflict=False,
+            )
+            deadline = time.monotonic() + 0.55
+            while time.monotonic() < deadline:
+                fg_chk, _ = inspect_foreground_window()
+                if (fg_chk.process_name or "").lower() in self._START_MENU_PROCESSES:
+                    time.sleep(0.06)
+                    break
+                time.sleep(0.025)
+            return
+
+        if pending.target_hwnd <= 0 or fg_now.hwnd == pending.target_hwnd:
+            return
+        if fg_proc not in self._DASHBOARD_HOST_PROCESSES or target_proc == fg_proc:
+            return
+        try:
+            import win32gui
+
+            if not win32gui.IsWindow(pending.target_hwnd) or not win32gui.IsWindowVisible(pending.target_hwnd):
+                return
+            win32gui.SetForegroundWindow(pending.target_hwnd)
+            deadline = time.monotonic() + 0.18
+            while time.monotonic() < deadline:
+                if int(win32gui.GetForegroundWindow() or 0) == pending.target_hwnd:
+                    break
+                time.sleep(0.015)
+        except Exception:
+            pass
+
     def resolve_confirmation(self, params: dict[str, Any]) -> dict[str, Any]:
         conf_id = str(params["confirmation_id"])
         approved = bool(params["approved"])
@@ -844,6 +913,8 @@ class DesktopHandsService:
             self.store.update_status(pending.task_id, TaskStatus.RUNNING)
         self.executor.clear_synthetic_tracking()
         self.input_monitor.arm_grace(1.2)
+        if self.armed_mode != "dry_run":
+            self._restore_window_focus_if_needed(pending)
         result = self.act({"action": pending.action.model_dump()}, from_user_confirmation=True)
         status = str(result.get("status") or "")
         detail_msg = str(result.get("detail") or result.get("reason") or f"Status: {status}")
