@@ -784,6 +784,18 @@ def test_start_menu_cache_stale_ttl_never_deadlocks_and_debug_formatters(tmp_pat
         svc.shutdown()
 
 
+def test_extract_json_repairs_stray_extra_closing_bracket():
+    """Verify _extract_json_object recovers from nested array extra ']]]' from small models."""
+    from desktop_hands.backends import _extract_json_object
+
+    bad = '{"action":"draw_path","monitor_id":"DISPLAY2","box":[535,245,965,910],"shapes":[["circle",50,50,34],["arc",50,70,16,200,340]]],"intent":"draw sad face"}'
+    parsed = _extract_json_object(bad)
+    assert parsed is not None
+    assert parsed["action"] == "draw_path"
+    assert len(parsed["shapes"]) == 2
+
+
+
 
 
 

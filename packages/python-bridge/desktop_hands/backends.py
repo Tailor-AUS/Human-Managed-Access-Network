@@ -755,7 +755,7 @@ def is_ollama_model_loaded(base_url: str | None, model: str, *, timeout_s: float
         return False
 
 
-_OLLAMA_LOCAL_NUM_CTX = 2048
+_OLLAMA_LOCAL_NUM_CTX = 3072
 
 
 def _is_gemma4_model(model: str) -> bool:
@@ -793,6 +793,7 @@ def prewarm_ollama_model_async(base_url: str, model: str, *, force: bool = False
             client = _get_http_client(endpoint)
             payload: dict[str, Any] = {
                 "model": clean_model,
+                "format": "json",
                 "stream": False,
                 "think": False,
                 "keep_alive": "60m",
@@ -807,8 +808,6 @@ def prewarm_ollama_model_async(base_url: str, model: str, *, force: bool = False
                     {"role": "user", "content": "GOAL: warmup\nACTIVE MONITOR: DISPLAY1\nRECENT STEPS: (warmup)"},
                 ],
             }
-            if not _is_gemma4_model(clean_model):
-                payload["format"] = "json"
             client.post(
                 f"{endpoint}/api/chat",
                 json=payload,
@@ -1328,8 +1327,9 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
             if isinstance(parsed, dict):
                 return parsed
         except Exception:
-            # Repair occasional small-model doubled quote before key names (e.g. ,""y":100)
+            # Repair occasional small-model doubled quote before key names or stray extra closing brackets (e.g. ]]],)
             repaired = re.sub(r'([,{]\s*)""([A-Za-z_][A-Za-z0-9_]*")', r'\1"\2', cand)
+            repaired = re.sub(r'\]\]\]+(\s*[,}])', r']]\1', repaired)
             if repaired != cand:
                 try:
                     parsed = json.loads(repaired)
@@ -1363,7 +1363,7 @@ _VISION_SYSTEM_PROMPT: str = "\n".join(
         "- Highlight/point/show WITHOUT clicking -> ALWAYS annotate_screen with tight box_norm (e.g. taskbar box_norm=[0,965,999,999]); NEVER click.",
         "- Open/launch/switch app -> emit launch_app with exact name from APPS (or click window center if open; if unlisted, press_key win then type_text with press_enter=true when start_menu_open=True). Never emit done until the app is visibly open/foreground.",
         "- Clicking inside FOREGROUND app: use exact OCR @(x,y) coords when available, strictly inside window_box=[x1,y1,x2,y2]. Never click a neighbouring window.",
-        '- Drawing shapes/faces/objects in Paint: once Paint is FOREGROUND, emit draw_path with box=<canvas_box from FOREGROUND> and shapes in clean 0..100 square canvas coords (center=(50,50); e.g. happy face: [["circle",50,50,34],["circle",38,40,4],["circle",62,40,4],["arc",50,52,18,20,160]]). Emit done on the next step.',
+        '- Drawing shapes/faces/objects in Paint: emit draw_path with monitor_id and box=<Paint canvas_box> and shapes in 0..100 square coords (center=(50,50); angles: 0=right, 90=down, 180=left, 270=up -> smile arc 20..160, sad/frown arc 200..340; e.g. happy face: [["circle",50,50,34],["circle",38,40,4],["circle",62,40,4],["arc",50,52,18,20,160]], sad face: [["circle",50,50,34],["circle",38,40,4],["circle",62,40,4],["arc",50,70,16,200,340]]). If RECENT STEPS already shows draw_path -> executed, IMMEDIATELY emit {"action":"done","summary":"..."}!',
         "- Never bypass UAC, Bitdefender, Windows Security, or password managers -> yield_to_user.",
         "- If RECENT STEPS says previous action caused no screen change, try a different target, hotkey, or request_high_res_crop.",
     ]
@@ -1498,8 +1498,9 @@ def _build_json_vision_user_prompt(
         box = w.get("box_norm") or [0, 0, 999, 999]
         cx = (int(box[0]) + int(box[2])) // 2
         cy = (int(box[1]) + int(box[3])) // 2
+        cbox_str = f" canvas_box={w['canvas_box']}" if w.get("canvas_box") else ""
         win_lines.append(
-            f"  - {w['process_name']} ({w['monitor_id']} center=({cx},{cy}) box={box}): {w['title'][:52]}"
+            f"  - {w['process_name']} ({w['monitor_id']} center=({cx},{cy}) box={box}{cbox_str}): {w['title'][:52]}"
         )
         if (
             str(w.get("monitor_id") or "") == monitor_id
@@ -1940,6 +1941,7 @@ class VisionActionBackendClient:
             chunks: list[str] = []
             req_payload: dict[str, Any] = {
                 "model": model,
+                "format": "json",
                 "stream": True,
                 "think": False,
                 "keep_alive": "60m",
@@ -1954,10 +1956,6 @@ class VisionActionBackendClient:
                     {"role": "user", "content": user_prompt, "images": [b64]},
                 ],
             }
-            # Gemma 4 has a 262K vocab where llama.cpp GBNF format="json" slows token sampling;
-            # Gemma 4 reliably emits clean JSON at temp=0, top_k=1 with _extract_json_object.
-            if not _is_gemma4_model(model):
-                req_payload["format"] = "json"
             with client.stream(
                 "POST",
                 f"{endpoint}/api/chat",

@@ -171,6 +171,11 @@ def _needs_local_ocr(goal: str, fg_proc_low: str) -> bool:
     g = (goal or "").lower()
     if "taskbar" in g and _is_highlight_only_goal(goal):
         return False
+    is_draw_goal = any(
+        kw in g for kw in ("draw ", "sketch ", "smiley", "happy face", "sad face", "draw a ")
+    ) and not any(kw in g for kw in ("click", "brush", "color", "colour", "file", "save", "menu", "tool", "select"))
+    if is_draw_goal:
+        return False
     if fg_proc_low in ("mspaint.exe", "blender.exe") and any(
         kw in g for kw in ("draw", "sketch", "paint", "face", "circle", "house", "sun", "star", "square")
     ) and not any(kw in g for kw in ("click", "brush", "color", "colour", "file", "save", "menu", "tool", "select")):
@@ -887,22 +892,29 @@ class DesktopAgentRunner:
                 )
                 fg_win_note = ""
                 fg_paint_canvas_box: tuple[int, int, int, int] | None = None
+                any_paint_win: tuple[str, tuple[int, int, int, int]] | None = None
                 for w in visible_wins:
+                    wb = w.get("box_norm") or [0, 0, 999, 999]
+                    w_mon_id = str(w.get("monitor_id") or mon.monitor_id)
+                    w_proc_low = str(w.get("process_name") or "").lower()
+                    if w_proc_low == "mspaint.exe":
+                        cbox = _estimate_paint_canvas_box(frame, mon, wb, w_mon_id)
+                        w["canvas_box"] = cbox
+                        cbox_t = (int(cbox[0]), int(cbox[1]), int(cbox[2]), int(cbox[3]))
+                        if any_paint_win is None:
+                            any_paint_win = (w_mon_id, cbox_t)
                     if int(w.get("hwnd") or 0) == int(fg.hwnd or -1):
-                        wb = w.get("box_norm") or [0, 0, 999, 999]
                         wcx = (int(wb[0]) + int(wb[2])) // 2
                         wcy = (int(wb[1]) + int(wb[3])) // 2
-                        fg_mon_id = str(w.get("monitor_id") or mon.monitor_id)
                         canvas_note = ""
-                        if fg_proc_low == "mspaint.exe":
-                            cbox = _estimate_paint_canvas_box(frame, mon, wb, fg_mon_id)
+                        if fg_proc_low == "mspaint.exe" and w.get("canvas_box"):
+                            cbox = w["canvas_box"]
                             fg_paint_canvas_box = (int(cbox[0]), int(cbox[1]), int(cbox[2]), int(cbox[3]))
                             canvas_note = f" | canvas_box={cbox}"
                         fg_win_note = (
-                            f" | fg_monitor={fg_mon_id} | window_box={wb} | "
+                            f" | fg_monitor={w_mon_id} | window_box={wb} | "
                             f"window_center=({wcx},{wcy}){canvas_note}"
                         )
-                        break
                 fg_desc = (
                     f"{fg.process_name} | \"{fg.window_title[:70]}\"{fg_win_note} | "
                     f"start_menu_open={start_menu_open} | elevated={fg.is_elevated} | "
@@ -1255,19 +1267,40 @@ class DesktopAgentRunner:
                         return
 
                     # Keep Paint drawing strictly below the top ribbon and inside the detected white canvas
-                    if action.kind == ActionKind.DRAW_PATH and fg_paint_canvas_box is not None:
+                    paint_guard_box = fg_paint_canvas_box or (any_paint_win[1] if any_paint_win else None)
+                    if action.kind == ActionKind.DRAW_PATH and paint_guard_box is not None:
+                        updates_dp: dict[str, Any] = {}
+                        if any_paint_win is not None and not fg_paint_canvas_box:
+                            # Paint is visible (e.g. on DISPLAY2 while widget had focus on DISPLAY1):
+                            # ensure monitor_id matches Paint and bring Paint to front cleanly before stroking.
+                            updates_dp["monitor_id"] = any_paint_win[0]
+                            if self._worker.armed_mode != "dry_run":
+                                try:
+                                    from desktop_hands.executor import _focus_existing_app_window
+
+                                    _focus_existing_app_window(("mspaint.exe",))
+                                    time.sleep(0.06)
+                                except Exception:
+                                    pass
                         if action.canvas_box is None:
-                            action = action.model_copy(update={"canvas_box": fg_paint_canvas_box})
+                            updates_dp["canvas_box"] = paint_guard_box
                         else:
                             bx1, by1, bx2, by2 = action.canvas_box
-                            clamped = (
-                                max(fg_paint_canvas_box[0], min(fg_paint_canvas_box[2] - 10, bx1)),
-                                max(fg_paint_canvas_box[1], min(fg_paint_canvas_box[3] - 10, by1)),
-                                min(fg_paint_canvas_box[2], max(fg_paint_canvas_box[0] + 10, bx2)),
-                                min(fg_paint_canvas_box[3], max(fg_paint_canvas_box[1] + 10, by2)),
-                            )
+                            # Reject obviously ungrounded boxes (e.g. [0,0,100,100] outside Paint)
+                            outside = bx2 <= paint_guard_box[0] + 20 or bx1 >= paint_guard_box[2] - 20 or by2 <= paint_guard_box[1] + 20
+                            if outside:
+                                clamped = paint_guard_box
+                            else:
+                                clamped = (
+                                    max(paint_guard_box[0], min(paint_guard_box[2] - 20, bx1)),
+                                    max(paint_guard_box[1], min(paint_guard_box[3] - 20, by1)),
+                                    min(paint_guard_box[2], max(paint_guard_box[0] + 20, bx2)),
+                                    min(paint_guard_box[3], max(paint_guard_box[1] + 20, by2)),
+                                )
                             if clamped != action.canvas_box:
-                                action = action.model_copy(update={"canvas_box": clamped})
+                                updates_dp["canvas_box"] = clamped
+                        if updates_dp:
+                            action = action.model_copy(update=updates_dp)
 
                     # Enforce focus verification during inference: stamp observed foreground process on untargeted TYPE_TEXT
                     if (
@@ -1446,9 +1479,14 @@ class DesktopAgentRunner:
                             with self._lock:
                                 self._monitor_id = mon_id
                             self._history_lines.append(f"Switched active observation to {mon_id}")
-                    self._history_lines.append(
-                        f"Step {self._step_count}: {action.kind.value} ({action.intent or 'ok'}) -> executed"
-                    )
+                    if action.kind == ActionKind.DRAW_PATH:
+                        self._history_lines.append(
+                            f"Step {self._step_count}: draw_path ({action.intent or 'Drew shapes in Paint'}) -> executed (drawing complete; emit done unless more edits were requested)"
+                        )
+                    else:
+                        self._history_lines.append(
+                            f"Step {self._step_count}: {action.kind.value} ({action.intent or 'ok'}) -> executed"
+                        )
                     if proposal.call_id:
                         call_results_this_turn.append(
                             {
