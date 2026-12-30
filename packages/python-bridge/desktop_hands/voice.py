@@ -267,6 +267,25 @@ def _ensure_cuda_dll_dirs() -> None:
             pass
 
 
+def _cudnn_supports_ctranslate2_cuda() -> bool:
+    """Verify cudnn_ops64_9.dll exports cudnnGetLibConfig before CTranslate2 CUDA init.
+
+    CTranslate2 >= 4.7 calls native exit(1) inside C++ if cudnnGetLibConfig is missing
+    (for example, torch 2.6+cu124 ships cuDNN 9.1.0 without that symbol), crashing the
+    host process in a way Python try/except cannot catch.
+    """
+    import ctypes
+
+    for dll_name in ("cudnn_ops64_9.dll", "cudnn_ops_infer64_8.dll"):
+        try:
+            dll = ctypes.WinDLL(dll_name)
+            if hasattr(dll, "cudnnGetLibConfig"):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def find_local_whisper_snapshot(
     preferred_models: tuple[str, ...] = ("small.en", "small", "base", "medium", "large-v3"),
 ) -> tuple[str, Path] | None:
@@ -359,7 +378,10 @@ class WarmLocalWhisperTranscriber:
 
                 use_cuda = False
                 try:
-                    use_cuda = ctranslate2.get_cuda_device_count() > 0
+                    use_cuda = (
+                        ctranslate2.get_cuda_device_count() > 0
+                        and _cudnn_supports_ctranslate2_cuda()
+                    )
                 except Exception:
                     use_cuda = False
 
@@ -382,6 +404,7 @@ class WarmLocalWhisperTranscriber:
                     str(self._snapshot_path),
                     device="cpu",
                     compute_type="int8",
+                    cpu_threads=min(8, max(2, os.cpu_count() or 4)),
                     local_files_only=True,
                 )
                 self._device = "cpu"

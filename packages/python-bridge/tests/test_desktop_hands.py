@@ -533,4 +533,21 @@ def test_physical_input_monitor_ignores_planning_phase_and_caps_lock_but_keeps_g
     assert mon.handle_key_event(msg=WM_KEYDOWN, vk_code=0x41, flags=0, extra_info=0) == "physical_keyboard"
 
 
+def test_whisper_cudnn_probe_guards_against_missing_symbol(monkeypatch):
+    import ctypes
+    from desktop_hands.voice import _cudnn_supports_ctranslate2_cuda
+
+    class _OldCudnn:
+        pass
+
+    class _NewCudnn:
+        cudnnGetLibConfig = object()
+
+    monkeypatch.setattr(ctypes, "WinDLL", lambda _name: _OldCudnn())
+    assert _cudnn_supports_ctranslate2_cuda() is False
+
+    monkeypatch.setattr(ctypes, "WinDLL", lambda _name: _NewCudnn())
+    assert _cudnn_supports_ctranslate2_cuda() is True
+
+
 
