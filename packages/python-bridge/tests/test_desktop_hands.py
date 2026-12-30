@@ -745,5 +745,45 @@ def test_gemma4_local_optimizations_canvas_and_ocr_gating():
     assert 840 <= cbox[3] <= 895
 
 
+def test_start_menu_cache_stale_ttl_never_deadlocks_and_debug_formatters(tmp_path):
+    """Regression test: stale TTL refresh must never self-deadlock on _START_MENU_CACHE_LOCK."""
+    import time
+    import desktop_hands.executor as ex
+    from desktop_hands.service import DesktopHandsService
+    from desktop_hands.widget import format_debug_drawer_text, format_latency_badge
+
+    # Populate cache, force TTL expiry, and verify re-entry returns immediately without deadlock
+    apps1 = ex.list_safe_installed_app_names(30)
+    assert isinstance(apps1, list)
+    ex._START_MENU_CACHE_TS = 0.0
+    t0 = time.perf_counter()
+    apps2 = ex.list_safe_installed_app_names(30)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 500.0, f"Stale TTL lookup stalled/deadlocked ({elapsed_ms:.1f}ms)"
+    assert isinstance(apps2, list)
+
+    # Verify /api/desktop/debug service snapshot & widget debug formatters
+    svc = DesktopHandsService(
+        data_root=tmp_path / "hman_dbg",
+        enable_input_monitor=False,
+        auto_select_local_ollama=False,
+        prewarm_ocr=False,
+    )
+    try:
+        snap = svc.get_debug_snapshot()
+        assert "agent" in snap and "foreground" in snap and "ollama" in snap
+        assert "agent_stack_top" in snap["agent"]
+        txt = format_debug_drawer_text(snap, extra_notes=["[18:00:00] PING OK"])
+        assert "AGENT:" in txt and "BRAIN:" in txt and "PING OK" in txt
+
+        b_ok, c_ok = format_latency_badge({"agent": {"state": "completed", "last_step_latency": {"total_ms": 284.0}}})
+        assert b_ok == "284ms" and c_ok == "#22c55e"
+        b_stall, c_stall = format_latency_badge({"agent": {"state": "running", "phase_elapsed_ms": 6200.0}})
+        assert "STALL" in b_stall and c_stall == "#ef4444"
+    finally:
+        svc.shutdown()
+
+
+
 
 

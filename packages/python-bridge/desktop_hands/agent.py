@@ -13,8 +13,10 @@ or skip confirmation gates.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import sys
 import threading
 import time
+import traceback
 from typing import Any
 
 from desktop_hands.actions import ActionKind, DesktopAction, action_summary
@@ -268,13 +270,16 @@ class DesktopAgentRunner:
         self._step_count: int = 0
         self._max_steps: int = 12
         self._phase: str = "idle"
+        self._phase_started_mono: float = time.monotonic()
         self._last_message: str = ""
         self._last_error: str | None = None
         self._last_model: str = ""
         self._last_provider: str = ""
+        self._last_raw_model_output: str = ""
         self._last_step_latency: dict[str, Any] = {}
         self._last_planned_action: dict[str, Any] | None = None
         self._last_planned_action_crop_b64: str = ""
+        self._debug_trace: list[dict[str, Any]] = []
         self._history_lines: list[str] = []
         self._interaction_id: str | None = None
         self._pending_call_results: list[dict[str, Any]] = []
@@ -302,11 +307,29 @@ class DesktopAgentRunner:
     def abort_event(self) -> threading.Event:
         return self._abort_event
 
+    def _push_trace(self, event_kind: str, **fields: Any) -> None:
+        entry: dict[str, Any] = {
+            "ts": round(time.time(), 2),
+            "clock": time.strftime("%H:%M:%S"),
+            "kind": event_kind,
+            **fields,
+        }
+        with self._lock:
+            self._debug_trace.append(entry)
+            if len(self._debug_trace) > 40:
+                self._debug_trace = self._debug_trace[-40:]
+
     def get_status(self) -> dict[str, Any]:
         with self._lock:
+            phase_elapsed_ms = (
+                round((time.monotonic() - self._phase_started_mono) * 1000.0, 1)
+                if self._state == "running"
+                else 0.0
+            )
             return {
                 "state": self._state,
                 "phase": self._phase,
+                "phase_elapsed_ms": phase_elapsed_ms,
                 "task_id": self._task_id,
                 "goal": self._goal,
                 "monitor_id": self._monitor_id,
@@ -316,10 +339,55 @@ class DesktopAgentRunner:
                 "last_error": self._last_error,
                 "model": self._last_model,
                 "provider": self._last_provider,
+                "last_raw_model_output": self._last_raw_model_output,
                 "last_step_latency": dict(self._last_step_latency),
                 "last_planned_action": dict(self._last_planned_action) if self._last_planned_action else None,
                 "last_planned_action_crop_b64": self._last_planned_action_crop_b64,
             }
+
+    def get_debug_snapshot(self) -> dict[str, Any]:
+        """Return live agent thread health, stack top, raw model output, and trace ring."""
+        with self._lock:
+            t = self._thread
+            tid = t.ident if t is not None else None
+            alive = bool(t is not None and t.is_alive())
+            phase_elapsed_ms = (
+                round((time.monotonic() - self._phase_started_mono) * 1000.0, 1)
+                if self._state == "running"
+                else 0.0
+            )
+            snap = {
+                "state": self._state,
+                "phase": self._phase,
+                "phase_elapsed_ms": phase_elapsed_ms,
+                "thread_alive": alive,
+                "thread_id": tid,
+                "task_id": self._task_id,
+                "goal": self._goal,
+                "monitor_id": self._monitor_id,
+                "step_count": self._step_count,
+                "max_steps": self._max_steps,
+                "model": self._last_model,
+                "provider": self._last_provider,
+                "last_message": self._last_message,
+                "last_error": self._last_error,
+                "last_raw_model_output": self._last_raw_model_output,
+                "last_step_latency": dict(self._last_step_latency),
+                "last_planned_action": dict(self._last_planned_action) if self._last_planned_action else None,
+                "trace": list(self._debug_trace[-25:]),
+            }
+        stack_lines: list[str] = []
+        if alive and tid is not None:
+            try:
+                frame = sys._current_frames().get(tid)
+                if frame is not None:
+                    for fs in traceback.extract_stack(frame)[-6:]:
+                        fname = fs.filename.replace("\\", "/").rsplit("/", 1)[-1]
+                        stack_lines.append(f"{fname}:{fs.lineno} in {fs.name} -> {(fs.line or '').strip()[:90]}")
+            except Exception:
+                pass
+        snap["agent_stack_top"] = stack_lines
+        return snap
 
     def start_task(
         self,
@@ -601,6 +669,8 @@ class DesktopAgentRunner:
 
     def _set_phase(self, phase: str, message: str) -> None:
         with self._lock:
+            if phase != self._phase:
+                self._phase_started_mono = time.monotonic()
             self._phase = phase
             self._last_message = message
         try:
@@ -848,6 +918,17 @@ class DesktopAgentRunner:
                     if _needs_installed_apps_context(goal, fg_proc_low, visible_wins)
                     else []
                 )
+                self._push_trace(
+                    "observe",
+                    step=self._step_count + 1,
+                    mon=mon.monitor_id,
+                    fg=fg.process_name,
+                    cap_ms=cap_ms,
+                    enc_ms=round(encoded.encode_ms, 1),
+                    ocr_ms=round(ocr_ms, 1),
+                    ring=sample.from_ring,
+                    apps=len(installed_apps),
+                )
                 plan: AgentStepPlan = self._backend.plan_next_step(
                     routing=self._worker.config.models,
                     goal=goal,
@@ -873,8 +954,24 @@ class DesktopAgentRunner:
                 with self._lock:
                     self._last_model = plan.model_used
                     self._last_provider = plan.provider_used
+                    self._last_raw_model_output = (plan.raw_text or "")[:320]
                     if plan.interaction_id:
                         self._interaction_id = plan.interaction_id
+
+                first_ctl = (
+                    plan.proposals[0].action.kind.value
+                    if (plan.proposals and plan.proposals[0].action is not None)
+                    else (plan.proposals[0].control if plan.proposals else "none")
+                )
+                self._push_trace(
+                    "model",
+                    step=self._step_count + 1,
+                    model=plan.model_used,
+                    infer_ms=plan.infer_ms,
+                    action=first_ctl,
+                    raw=(plan.raw_text or "")[:220],
+                    error=(plan.error or "")[:160] if plan.error else None,
+                )
 
                 if plan.error:
                     with self._lock:
@@ -1262,6 +1359,16 @@ class DesktopAgentRunner:
                             "total_ms": total_ms,
                         },
                     )
+                    self._push_trace(
+                        "act",
+                        step=self._step_count,
+                        action_kind=action.kind.value,
+                        status=status,
+                        verdict=str(act_res.get("verdict") or "allow"),
+                        exec_ms=round(exec_ms, 1),
+                        total_ms=round(total_ms, 1),
+                        detail=str(act_res.get("reason") or act_res.get("detail") or "")[:120],
+                    )
                     with self._lock:
                         self._last_step_latency = step_lat
 
@@ -1497,8 +1604,10 @@ class DesktopAgentRunner:
         with self._lock:
             self._state = agent_state
             self._phase = agent_state
+            self._phase_started_mono = time.monotonic()
             self._last_message = message
             self._last_error = error
+        self._push_trace("finish", state=agent_state, message=message[:140], error=(error or "")[:140] if error else None)
         try:
             self._worker.store.update_status(
                 task_id,

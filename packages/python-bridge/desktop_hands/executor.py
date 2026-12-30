@@ -377,12 +377,98 @@ _BLOCKED_LAUNCH_NAME_TOKENS: tuple[str, ...] = (
     "website",
 )
 
-_START_MENU_CACHE_LOCK = threading.Lock()
+_START_MENU_CACHE_LOCK = threading.RLock()
 _START_MENU_CACHE_TS: float = 0.0
 _START_MENU_CACHE: dict[str, dict[str, Any]] = {}
 _START_MENU_NAMES_CACHE: list[str] = []
 _START_MENU_REFRESHING: bool = False
 _START_MENU_CACHE_TTL_S: float = 300.0
+
+
+def _parse_windows_lnk_target(lnk_path: Path) -> tuple[str, str]:
+    """Pure-Python MS-SHLLINK (.lnk) parser returning (target_path, arguments).
+
+    Avoids WScript.Shell COM entirely (zero CoInitialize/STA deadlocks, zero IUnknown
+    release exceptions, and ~100x faster than win32com: ~5ms vs 470ms).
+    """
+    try:
+        data = lnk_path.read_bytes()
+    except Exception:
+        return "", ""
+    if len(data) < 76:
+        return "", ""
+    header_size = int.from_bytes(data[0:4], "little")
+    if header_size != 0x4C:
+        return "", ""
+    flags = int.from_bytes(data[20:24], "little")
+    has_id_list = bool(flags & 0x0001)
+    has_link_info = bool(flags & 0x0002)
+    has_name = bool(flags & 0x0004)
+    has_rel_path = bool(flags & 0x0008)
+    has_working_dir = bool(flags & 0x0010)
+    has_arguments = bool(flags & 0x0020)
+    is_unicode = bool(flags & 0x0080)
+
+    off = 76
+    if has_id_list:
+        if off + 2 > len(data):
+            return "", ""
+        id_size = int.from_bytes(data[off : off + 2], "little")
+        off += 2 + id_size
+
+    target_path = ""
+    if has_link_info:
+        if off + 28 > len(data):
+            return "", ""
+        li_size = int.from_bytes(data[off : off + 4], "little")
+        li_hdr_size = int.from_bytes(data[off + 4 : off + 8], "little")
+        li_flags = int.from_bytes(data[off + 8 : off + 12], "little")
+        li_end = min(len(data), off + li_size)
+        if li_flags & 0x0001:  # VolumeIDAndLocalBasePath
+            if li_hdr_size >= 0x24 and off + 32 <= li_end:
+                u_off = int.from_bytes(data[off + 28 : off + 32], "little")
+                if u_off and off + u_off < li_end:
+                    raw_u = data[off + u_off : li_end]
+                    # Split at UTF-16LE NUL terminator (aligned to 2 bytes)
+                    nul = -1
+                    for i in range(0, len(raw_u) - 1, 2):
+                        if raw_u[i] == 0 and raw_u[i + 1] == 0:
+                            nul = i
+                            break
+                    if nul > 0:
+                        target_path = raw_u[:nul].decode("utf-16-le", errors="ignore").strip()
+            if not target_path:
+                a_off = int.from_bytes(data[off + 16 : off + 20], "little")
+                if a_off and off + a_off < li_end:
+                    raw_a = data[off + a_off : li_end]
+                    nul = raw_a.find(b"\x00")
+                    if nul > 0:
+                        target_path = raw_a[:nul].decode("mbcs", errors="ignore").strip()
+        off += li_size
+
+    def _read_counted_str(pos: int) -> tuple[str, int]:
+        if pos + 2 > len(data):
+            return "", len(data)
+        char_count = int.from_bytes(data[pos : pos + 2], "little")
+        pos += 2
+        byte_len = char_count * (2 if is_unicode else 1)
+        if pos + byte_len > len(data):
+            return "", len(data)
+        chunk = data[pos : pos + byte_len]
+        text = chunk.decode("utf-16-le" if is_unicode else "mbcs", errors="ignore")
+        return text.strip(), pos + byte_len
+
+    if has_name:
+        _, off = _read_counted_str(off)
+    if has_rel_path:
+        _, off = _read_counted_str(off)
+    if has_working_dir:
+        _, off = _read_counted_str(off)
+    arguments = ""
+    if has_arguments:
+        arguments, off = _read_counted_str(off)
+
+    return target_path, arguments
 
 
 def _refresh_start_menu_apps_sync() -> dict[str, dict[str, Any]]:
@@ -392,14 +478,7 @@ def _refresh_start_menu_apps_sync() -> dict[str, dict[str, Any]]:
         Path(os.path.expandvars(r"%ProgramData%\Microsoft\Windows\Start Menu\Programs")),
         Path(os.path.expandvars(r"%AppData%\Microsoft\Windows\Start Menu\Programs")),
     ]
-    com_initialized = False
     try:
-        import pythoncom
-        import win32com.client
-
-        pythoncom.CoInitialize()
-        com_initialized = True
-        shell = win32com.client.Dispatch("WScript.Shell")
         for root in roots:
             if not root.exists():
                 continue
@@ -407,17 +486,15 @@ def _refresh_start_menu_apps_sync() -> dict[str, dict[str, Any]]:
                 stem = lnk.stem.strip()
                 if not stem:
                     continue
-                try:
-                    sc = shell.CreateShortcut(str(lnk))
-                    tgt_raw = (sc.TargetPath or "").strip()
-                    args_raw = (sc.Arguments or "").strip()
-                except Exception:
-                    continue
+                tgt_raw, args_raw = _parse_windows_lnk_target(lnk)
                 # Skip shortcuts requiring custom arguments (e.g. PWAs, shell scripts)
                 if args_raw or not tgt_raw.lower().endswith(".exe"):
                     continue
                 tgt_path = Path(tgt_raw)
-                if not tgt_path.is_file():
+                try:
+                    if not tgt_path.is_file():
+                        continue
+                except Exception:
                     continue
                 if _is_blocked_launch_target(stem, tgt_path):
                     continue
@@ -430,14 +507,6 @@ def _refresh_start_menu_apps_sync() -> dict[str, dict[str, Any]]:
                     }
     except Exception:
         pass
-    finally:
-        if com_initialized:
-            try:
-                import pythoncom
-
-                pythoncom.CoUninitialize()
-            except Exception:
-                pass
 
     seen: dict[str, str] = {}
     for spec in SAFE_LAUNCH_APPS.values():
@@ -460,7 +529,7 @@ def _refresh_start_menu_apps_sync() -> dict[str, dict[str, Any]]:
 
 
 def prewarm_start_menu_apps_async() -> None:
-    """Populate the safe Start Menu app index on a background thread (avoids 470ms Step 1 stall)."""
+    """Populate the safe Start Menu app index on a background thread (non-blocking)."""
     global _START_MENU_REFRESHING
     with _START_MENU_CACHE_LOCK:
         if _START_MENU_REFRESHING:
@@ -492,22 +561,31 @@ def _is_blocked_launch_target(name: str, exe_path: Path | str) -> bool:
 def discover_start_menu_apps(*, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
     """Read-only cached index of benign installed Windows Start Menu .lnk desktop apps."""
     now = time.monotonic()
+    stale = False
+    cached: dict[str, dict[str, Any]] | None = None
     with _START_MENU_CACHE_LOCK:
         if not force_refresh and _START_MENU_CACHE:
-            if (now - _START_MENU_CACHE_TS) >= _START_MENU_CACHE_TTL_S:
-                # Stale-while-revalidate: never block the live agent hot path for 470ms
-                prewarm_start_menu_apps_async()
-            return dict(_START_MENU_CACHE)
+            stale = (now - _START_MENU_CACHE_TS) >= _START_MENU_CACHE_TTL_S
+            cached = dict(_START_MENU_CACHE)
+    if cached is not None:
+        if stale:
+            prewarm_start_menu_apps_async()
+        return cached
     return _refresh_start_menu_apps_sync()
 
 
 def list_safe_installed_app_names(limit: int = 60) -> list[str]:
     """Return sorted display names of benign installed Windows apps for AI reasoning context."""
+    stale = False
+    cached_names: list[str] | None = None
     with _START_MENU_CACHE_LOCK:
         if _START_MENU_NAMES_CACHE:
-            if (time.monotonic() - _START_MENU_CACHE_TS) >= _START_MENU_CACHE_TTL_S:
-                prewarm_start_menu_apps_async()
-            return list(_START_MENU_NAMES_CACHE[: max(1, int(limit))])
+            stale = (time.monotonic() - _START_MENU_CACHE_TS) >= _START_MENU_CACHE_TTL_S
+            cached_names = list(_START_MENU_NAMES_CACHE[: max(1, int(limit))])
+    if cached_names is not None:
+        if stale:
+            prewarm_start_menu_apps_async()
+        return cached_names
     discover_start_menu_apps()
     with _START_MENU_CACHE_LOCK:
         return list(_START_MENU_NAMES_CACHE[: max(1, int(limit))])

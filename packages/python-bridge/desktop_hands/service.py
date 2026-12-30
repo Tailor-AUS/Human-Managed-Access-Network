@@ -1183,3 +1183,70 @@ class DesktopHandsService:
             "custom_base_url": self.config.models.custom_base_url or "",
             "readiness": readiness,
         }
+
+    def get_debug_snapshot(self) -> dict[str, Any]:
+        """Return live diagnostic telemetry: agent trace, stack top, Ollama VRAM/ctx, and foreground."""
+        t0 = time.perf_counter_ns()
+        topo = self._refresh_topology()
+        cx, cy = query_cursor_physical_pos()
+        cursor_mon = topo.monitor_at(cx, cy) or topo.primary_monitor()
+        cursor_norm = monitor_px_to_normalized(cursor_mon, cx, cy)
+        fg, fg_ms = inspect_foreground_window()
+
+        ollama_url = resolve_ollama_base_url(self.config.models.custom_base_url)
+        ollama_ps: list[dict[str, Any]] = []
+        ollama_probe_ms = 0.0
+        ollama_err: str | None = None
+        try:
+            import httpx
+
+            p0 = time.perf_counter_ns()
+            with httpx.Client(trust_env=False, timeout=1.0) as client:
+                r = client.get(f"{ollama_url}/api/ps")
+            ollama_probe_ms = round((time.perf_counter_ns() - p0) / 1e6, 1)
+            if r.status_code == 200:
+                for item in r.json().get("models") or []:
+                    ollama_ps.append(
+                        {
+                            "name": str(item.get("name") or item.get("model") or ""),
+                            "vram_gb": round(float(item.get("size_vram") or 0) / 1e9, 2),
+                            "context_length": int(item.get("context_length") or 0),
+                            "expires_at": str(item.get("expires_at") or ""),
+                        }
+                    )
+            else:
+                ollama_err = f"HTTP {r.status_code}"
+        except Exception as exc:
+            ollama_err = f"{type(exc).__name__}: {exc}"[:140]
+
+        with self._state_lock:
+            recent_lat = list(self.recent_latencies[-10:])
+
+        return {
+            "ts": round(time.time(), 2),
+            "debug_ms": round((time.perf_counter_ns() - t0) / 1e6, 1),
+            "armed_mode": self.armed_mode,
+            "provider": self.config.models.provider.value,
+            "fast_action_model": self.config.models.fast_action_model,
+            "allow_cloud_escalation": self.config.models.allow_cloud_escalation,
+            "held_inputs": [list(h) for h in self.ledger.active_holds],
+            "foreground": {
+                "process_name": fg.process_name,
+                "window_title": fg.window_title[:90],
+                "is_elevated": fg.is_elevated,
+                "hwnd": fg.hwnd,
+                "monitor_id": cursor_mon.monitor_id,
+                "cursor_px": [cx, cy],
+                "cursor_norm": [cursor_norm[0], cursor_norm[1]],
+                "inspect_ms": round(fg_ms, 2),
+            },
+            "ollama": {
+                "endpoint": ollama_url,
+                "probe_ms": ollama_probe_ms,
+                "loaded_models": ollama_ps,
+                "error": ollama_err,
+            },
+            "agent": self.agent.get_debug_snapshot(),
+            "recent_latencies": recent_lat,
+            "audit_tail": self.audit.read_recent(8),
+        }

@@ -21,6 +21,7 @@ import argparse
 import ctypes
 from dataclasses import dataclass
 import io
+import json
 import math
 import os
 import queue
@@ -177,6 +178,109 @@ def format_brain_label(provider: str, model: str) -> str:
     return model or provider or "Local"
 
 
+def format_latency_badge(state: dict[str, Any] | None) -> tuple[str, str]:
+    """Return (short_badge_text, color_hex) for the bubble header live telemetry pill."""
+    if not state:
+        return "", "#94a3b8"
+    agent = state.get("agent") or {}
+    st = str(agent.get("state") or "idle")
+    elapsed_ms = float(agent.get("phase_elapsed_ms") or 0.0)
+    if st == "running":
+        if elapsed_ms >= 5000.0:
+            return f"STALL {elapsed_ms / 1000.0:.1f}s", "#ef4444"
+        if elapsed_ms >= 100.0:
+            return f"{elapsed_ms / 1000.0:.1f}s", "#22d3ee"
+        return "RUN", "#22d3ee"
+    if st == "error":
+        return "ERR", "#ef4444"
+    lat = agent.get("last_step_latency") or {}
+    tot = lat.get("total_ms")
+    if isinstance(tot, (int, float)) and tot > 0:
+        if tot < 1000.0:
+            return f"{tot:.0f}ms", "#22c55e"
+        return f"{tot / 1000.0:.2f}s", "#f59e0b"
+    return "", "#94a3b8"
+
+
+def format_debug_drawer_text(debug_snap: dict[str, Any] | None, *, extra_notes: list[str] | None = None) -> str:
+    """Format a compact, high-signal monospace debug console snapshot for the widget drawer."""
+    lines: list[str] = []
+    if extra_notes:
+        for note in extra_notes[-4:]:
+            lines.append(note)
+        lines.append("-" * 52)
+    if not debug_snap:
+        lines.append("No debug telemetry yet — click Ping or Refresh.")
+        return "\n".join(lines)
+
+    ag = debug_snap.get("agent") or {}
+    fg = debug_snap.get("foreground") or {}
+    ol = debug_snap.get("ollama") or {}
+    loaded = ol.get("loaded_models") or []
+    ol_str = (
+        ", ".join(f"{m.get('name')} {m.get('vram_gb')}GB ctx={m.get('context_length')}" for m in loaded)
+        if loaded
+        else (f"ERR {ol.get('error')}" if ol.get("error") else "none loaded")
+    )
+    elapsed_s = float(ag.get("phase_elapsed_ms") or 0.0) / 1000.0
+    lines.append(
+        f"AGENT: {ag.get('state','idle')} | phase={ag.get('phase','idle')} ({elapsed_s:.1f}s) | "
+        f"step={ag.get('step_count',0)}/{ag.get('max_steps',12)} | thr={'UP' if ag.get('thread_alive') else 'idle'}"
+    )
+    lines.append(
+        f"BRAIN: {debug_snap.get('provider')} / {debug_snap.get('fast_action_model')} | "
+        f"OLLAMA({ol.get('probe_ms',0)}ms): {ol_str}"
+    )
+    cn = fg.get("cursor_norm") or [0, 0]
+    lines.append(
+        f"FG: {fg.get('process_name') or '?'} ({fg.get('monitor_id') or '?'}) "
+        f"cur=({cn[0]},{cn[1]}) elev={fg.get('is_elevated')} holds={len(debug_snap.get('held_inputs') or [])}"
+    )
+    lat = ag.get("last_step_latency") or {}
+    if lat:
+        lines.append(
+            f"LAST MS: cap={lat.get('capture_ms',0):.0f} enc={lat.get('encode_ms',0):.0f} "
+            f"ocr={lat.get('ocr_ms',0):.0f} inf={lat.get('infer_ms',0):.0f} "
+            f"exec={lat.get('exec_ms',0):.0f} tot={lat.get('total_ms',0):.0f}"
+        )
+    if ag.get("last_error"):
+        lines.append(f"ERROR: {ag['last_error']}")
+    raw_out = str(ag.get("last_raw_model_output") or "").strip()
+    if raw_out:
+        lines.append(f"RAW: {raw_out[:200]}")
+    stack = ag.get("agent_stack_top") or []
+    if stack:
+        lines.append("STACK (live agent thread):")
+        for s_line in stack[-4:]:
+            lines.append(f"  {s_line}")
+    trace = ag.get("trace") or []
+    if trace:
+        lines.append("TRACE (newest first):")
+        for ev in reversed(trace[-10:]):
+            clk = ev.get("clock", "")
+            k = ev.get("kind", "")
+            if k == "observe":
+                lines.append(
+                    f"  [{clk}] obs s{ev.get('step')} {ev.get('mon')} fg={ev.get('fg')} "
+                    f"cap={ev.get('cap_ms')}ms enc={ev.get('enc_ms')}ms ocr={ev.get('ocr_ms')}ms"
+                )
+            elif k == "model":
+                err = f" ERR={ev.get('error')}" if ev.get("error") else ""
+                lines.append(
+                    f"  [{clk}] llm s{ev.get('step')} {ev.get('model')} {ev.get('infer_ms')}ms -> {ev.get('action')}{err}"
+                )
+            elif k == "act":
+                lines.append(
+                    f"  [{clk}] act s{ev.get('step')} {ev.get('action_kind') or ev.get('kind')} {ev.get('status')} "
+                    f"exec={ev.get('exec_ms')}ms tot={ev.get('total_ms')}ms"
+                )
+            elif k == "finish":
+                lines.append(f"  [{clk}] end {ev.get('state')}: {str(ev.get('message') or '')[:90]}")
+            else:
+                lines.append(f"  [{clk}] {k}: {ev}")
+    return "\n".join(lines)
+
+
 # ── Loopback HTTP Client ────────────────────────────────────────────
 
 
@@ -209,6 +313,19 @@ class WidgetBridgeClient:
 
     def get_state(self) -> dict[str, Any]:
         r = self._client.get("/api/desktop/state", timeout=4.0)
+        r.raise_for_status()
+        return r.json()
+
+    def get_debug(self) -> dict[str, Any]:
+        r = self._client.get("/api/desktop/debug", timeout=4.0)
+        r.raise_for_status()
+        return r.json()
+
+    def observe_probe(self, monitor_id: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"target_width": 768, "force_fresh": True, "include_windows": True}
+        if monitor_id:
+            payload["monitor_id"] = monitor_id
+        r = self._client.post("/api/desktop/observe", json=payload, timeout=6.0)
         r.raise_for_status()
         return r.json()
 
@@ -401,13 +518,19 @@ class HmanClippyWidget:
 
     DOCK_W = 246
     DOCK_H = 62
-    BUBBLE_W = 326
+    BUBBLE_W = 336
+    DEBUG_BUBBLE_W = 456
 
     def __init__(self, base_url: str = "http://127.0.0.1:8765", token: str | None = None) -> None:
         self.client = WidgetBridgeClient(base_url=base_url, token=token)
         self.mic = WidgetMicRecorder()
         self._ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._state: dict[str, Any] | None = None
+        self._debug_snap: dict[str, Any] | None = None
+        self._debug_open: bool = False
+        self._debug_notes: list[str] = []
+        self._debug_poll_inflight: bool = False
+        self._last_debug_poll_ts: float = 0.0
         self._expanded: bool = True
         self._status_override: str | None = None
         self._status_override_until: float = 0.0
@@ -621,6 +744,16 @@ class HmanClippyWidget:
             cursor="hand2",
         ).pack(side="right")
 
+        self.lat_lbl = tk.Label(
+            b_hdr,
+            text="",
+            fg=self.MUTED,
+            bg=self.BG,
+            font=("Consolas", 8, "bold"),
+            padx=4,
+        )
+        self.lat_lbl.pack(side="right")
+
         # Inline Gate 5 Passphrase Unlock Bar (hidden automatically once unlocked)
         self.g5_frame = tk.Frame(b_inner, bg="#291d0b", padx=6, pady=5)
         tk.Label(
@@ -787,6 +920,66 @@ class HmanClippyWidget:
         )
         self.brain_btn.pack(side="right", padx=(0, 4))
 
+        self.debug_btn = tk.Button(
+            foot,
+            text="Dbg",
+            command=self._toggle_debug,
+            bg="#1e293b",
+            fg=self.MUTED,
+            activebackground="#334155",
+            activeforeground=self.TEXT,
+            relief="flat",
+            bd=0,
+            padx=6,
+            pady=1,
+            font=("Segoe UI", 7, "bold"),
+            cursor="hand2",
+        )
+        self.debug_btn.pack(side="right", padx=(0, 4))
+
+        # Collapsible Live Debug Drawer (hidden by default; click Dbg to open)
+        self.debug_frame = tk.Frame(b_inner, bg="#070d1a", padx=6, pady=6)
+        dbg_bar = tk.Frame(self.debug_frame, bg="#070d1a")
+        dbg_bar.pack(fill="x", pady=(0, 4))
+        for lbl, cmd in (
+            ("Ping", self._dbg_ping),
+            ("Snap", self._dbg_snap),
+            ("Stack", self._dbg_stack),
+            ("Copy", self._dbg_copy),
+            ("Clear", self._dbg_clear),
+        ):
+            tk.Button(
+                dbg_bar,
+                text=lbl,
+                command=cmd,
+                bg="#162238",
+                fg=self.CYAN if lbl in ("Ping", "Copy") else self.TEXT,
+                activebackground="#243452",
+                activeforeground="#ffffff",
+                relief="flat",
+                bd=0,
+                padx=7,
+                pady=2,
+                font=("Segoe UI", 7, "bold"),
+                cursor="hand2",
+            ).pack(side="left", padx=(0, 4))
+
+        self.debug_text = tk.Text(
+            self.debug_frame,
+            height=12,
+            bg="#050a14",
+            fg="#cbd5e1",
+            insertbackground=self.CYAN,
+            relief="flat",
+            bd=0,
+            wrap="word",
+            font=("Consolas", 8),
+            padx=5,
+            pady=4,
+        )
+        self.debug_text.pack(fill="both", expand=True)
+        self.debug_text.configure(state="disabled")
+
         self._apply_win32_style(self.root)
         self._apply_win32_style(self.bubble)
         self._position_bubble()
@@ -816,6 +1009,9 @@ class HmanClippyWidget:
         self._dock_x = ox + dx
         self._dock_y = oy + dy
         self.root.geometry(format_tk_geometry(self.DOCK_W, self.DOCK_H, self._dock_x, self._dock_y))
+        badge_txt, badge_fg = format_latency_badge(st)
+        self.lat_lbl.configure(text=badge_txt, fg=badge_fg)
+
         if self._expanded:
             self._position_bubble()
 
@@ -842,13 +1038,137 @@ class HmanClippyWidget:
     def _position_bubble(self) -> None:
         self.bubble.update_idletasks()
         bh = max(92, self.bubble.winfo_reqheight())
-        bw = self.BUBBLE_W
+        bw = self.DEBUG_BUBBLE_W if self._debug_open else self.BUBBLE_W
         bx = self._dock_x + self.DOCK_W - bw
         by = self._dock_y - bh - 8
         mon = self._topology.monitor_at(self._dock_x, self._dock_y) or self._topology.primary_monitor()
+        if bx < mon.work_area.left + 8:
+            bx = mon.work_area.left + 8
         if by < mon.work_area.top + 8:
             by = self._dock_y + self.DOCK_H + 8
         self.bubble.geometry(format_tk_geometry(bw, bh, bx, by))
+
+    def _toggle_debug(self) -> None:
+        self._debug_open = not self._debug_open
+        if self._debug_open:
+            self.debug_btn.configure(bg="#164e63", fg=self.CYAN)
+            if not self.debug_frame.winfo_ismapped():
+                self.debug_frame.pack(fill="both", expand=True, pady=(6, 0))
+            self._render_debug_drawer()
+            self._poll_debug_now()
+        else:
+            self.debug_btn.configure(bg="#1e293b", fg=self.MUTED)
+            if self.debug_frame.winfo_ismapped():
+                self.debug_frame.pack_forget()
+        if self._expanded:
+            self._position_bubble()
+
+    def _append_debug_note(self, line: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        self._debug_notes.append(f"[{ts}] {line}")
+        if len(self._debug_notes) > 12:
+            self._debug_notes = self._debug_notes[-12:]
+        if self._debug_open:
+            self._render_debug_drawer()
+
+    def _render_debug_drawer(self) -> None:
+        txt = format_debug_drawer_text(self._debug_snap, extra_notes=self._debug_notes)
+        self.debug_text.configure(state="normal")
+        self.debug_text.delete("1.0", self._tk.END)
+        self.debug_text.insert("1.0", txt)
+        self.debug_text.configure(state="disabled")
+
+    def _poll_debug_now(self) -> None:
+        if self._debug_poll_inflight:
+            return
+        self._debug_poll_inflight = True
+        self._last_debug_poll_ts = time.monotonic()
+
+        def _work() -> None:
+            try:
+                snap = self.client.get_debug()
+                self._ui_queue.put(("debug_snap", snap))
+            except Exception as exc:
+                self._ui_queue.put(("debug_note", f"debug poll err: {exc}"))
+            finally:
+                self._debug_poll_inflight = False
+
+        self._post_bg(_work)
+
+    def _dbg_ping(self) -> None:
+        def _work() -> None:
+            t0 = time.perf_counter_ns()
+            try:
+                snap = self.client.get_debug()
+                rtt = (time.perf_counter_ns() - t0) / 1e6
+                ol = snap.get("ollama") or {}
+                loaded = ol.get("loaded_models") or []
+                m_info = (
+                    f"{loaded[0].get('name')} ({loaded[0].get('vram_gb')}GB ctx={loaded[0].get('context_length')})"
+                    if loaded
+                    else (ol.get("error") or "no model loaded")
+                )
+                self._ui_queue.put(("debug_snap", snap))
+                self._ui_queue.put(("debug_note", f"PING OK bridge={rtt:.1f}ms ollama={ol.get('probe_ms',0)}ms -> {m_info}"))
+            except Exception as exc:
+                self._ui_queue.put(("debug_note", f"PING FAIL: {exc}"))
+
+        self._post_bg(_work)
+
+    def _dbg_snap(self) -> None:
+        def _work() -> None:
+            try:
+                res = self.client.observe_probe()
+                lat = res.get("latency_ms") or {}
+                fg = res.get("foreground") or {}
+                self._ui_queue.put(
+                    (
+                        "debug_note",
+                        f"SNAP {res.get('monitor_id')} fg={fg.get('process_name')} "
+                        f"cap={lat.get('capture_ms')}ms enc={lat.get('encode_ms')}ms "
+                        f"wins={len(res.get('visible_windows') or [])}",
+                    )
+                )
+            except Exception as exc:
+                self._ui_queue.put(("debug_note", f"SNAP FAIL: {exc}"))
+
+        self._post_bg(_work)
+
+    def _dbg_stack(self) -> None:
+        def _work() -> None:
+            try:
+                snap = self.client.get_debug()
+                self._ui_queue.put(("debug_snap", snap))
+                stack = ((snap.get("agent") or {}).get("agent_stack_top")) or []
+                if stack:
+                    self._ui_queue.put(("debug_note", f"STACK TOP: {stack[-1]}"))
+                else:
+                    self._ui_queue.put(("debug_note", "STACK: agent thread idle (not blocked)"))
+            except Exception as exc:
+                self._ui_queue.put(("debug_note", f"STACK FAIL: {exc}"))
+
+        self._post_bg(_work)
+
+    def _dbg_copy(self) -> None:
+        payload = {
+            "debug": self._debug_snap,
+            "notes": self._debug_notes,
+            "armed_mode": (self._state or {}).get("armed_mode"),
+            "agent": (self._state or {}).get("agent"),
+        }
+        try:
+            text = json.dumps(payload, indent=2)
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.root.update_idletasks()
+            self._append_debug_note(f"Copied debug JSON ({len(text)} chars) to clipboard")
+            self._set_notice("Debug snapshot copied to clipboard", ttl_s=3.0)
+        except Exception as exc:
+            self._append_debug_note(f"Copy failed: {exc}")
+
+    def _dbg_clear(self) -> None:
+        self._debug_notes.clear()
+        self._render_debug_drawer()
 
     def _toggle_bubble(self) -> None:
         self._expanded = not self._expanded
@@ -866,10 +1186,14 @@ class HmanClippyWidget:
         c.delete("all")
         st = self._state or {}
         mode = str(st.get("armed_mode") or "dry_run")
-        agent_st = str((st.get("agent") or {}).get("state") or "idle")
+        agent = st.get("agent") or {}
+        agent_st = str(agent.get("state") or "idle")
+        stalled = agent_st == "running" and float(agent.get("phase_elapsed_ms") or 0.0) >= 5000.0
         has_pending = bool(st.get("pending_confirmations"))
 
         if self.mic.recording:
+            ring = self.RED
+        elif agent_st == "error" or stalled:
             ring = self.RED
         elif has_pending:
             ring = self.AMBER
@@ -915,6 +1239,8 @@ class HmanClippyWidget:
         # Subtle smile/status arc
         if self.mic.recording:
             c.create_oval(22, 30, 28, 35, fill=self.RED, outline="")
+        elif agent_st == "error" or stalled:
+            c.create_line(19, 32, 31, 32, fill=self.AMBER, width=1.8)
         else:
             c.create_arc(18, 26, 32, 35, start=200, extent=140, style="arc", outline=self.MUTED, width=1.6)
 
@@ -1127,6 +1453,9 @@ class HmanClippyWidget:
             if self.conf_frame.winfo_ismapped():
                 self.conf_frame.pack_forget()
 
+        badge_txt, badge_fg = format_latency_badge(st)
+        self.lat_lbl.configure(text=badge_txt, fg=badge_fg)
+
         if self._expanded:
             self._position_bubble()
 
@@ -1141,6 +1470,12 @@ class HmanClippyWidget:
                 break
             if kind == "state":
                 self._apply_state(payload)
+            elif kind == "debug_snap":
+                self._debug_snap = payload
+                if self._debug_open:
+                    self._render_debug_drawer()
+            elif kind == "debug_note":
+                self._append_debug_note(str(payload))
             elif kind == "notice":
                 self._set_notice(str(payload))
             elif kind == "voice_done":
@@ -1198,6 +1533,12 @@ class HmanClippyWidget:
                     self._poll_inflight = False
 
             self._post_bg(_poll)
+
+        # Auto-refresh debug drawer telemetry when open
+        if self._debug_open:
+            dbg_interval = 0.6 if active else 1.8
+            if not self._debug_poll_inflight and (now - self._last_debug_poll_ts) >= dbg_interval:
+                self._poll_debug_now()
 
         self.root.after(80, self._tick)
 

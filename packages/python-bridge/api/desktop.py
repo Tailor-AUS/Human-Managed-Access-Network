@@ -201,6 +201,11 @@ def desktop_state() -> dict[str, Any]:
     return get_service().get_state()
 
 
+@router.get("/debug")
+def desktop_debug() -> dict[str, Any]:
+    return get_service().get_debug_snapshot()
+
+
 @router.post("/observe")
 def desktop_observe(body: ObserveIn) -> dict[str, Any]:
     return get_service().observe(body.model_dump(exclude_none=True))
