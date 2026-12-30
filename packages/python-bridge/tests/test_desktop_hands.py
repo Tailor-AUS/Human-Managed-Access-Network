@@ -303,7 +303,7 @@ def test_spoken_repeated_punctuated_open_edge_resolves_to_start_launch():
         {"process_name": "claude.exe", "monitor_id": "DISPLAY2", "box_norm": [500, 0, 999, 970], "title": "Claude"},
     ]
     s1 = _resolve_target_app_status("Open, edge, open edge.", wins, "chrome.exe | .HMAN | start_menu_open=False")
-    assert s1 is not None and "NOT_OPEN" in s1 and "'edge'" in s1 and "press_key win" in s1
+    assert s1 is not None and "NOT_OPEN" in s1 and "'edge'" in s1 and "launch_app" in s1
 
     s2 = _resolve_target_app_status("Open, edge, open edge.", wins, "SearchHost.exe | Search | start_menu_open=True")
     assert s2 is not None and "press_enter=true" in s2 and "'edge'" in s2

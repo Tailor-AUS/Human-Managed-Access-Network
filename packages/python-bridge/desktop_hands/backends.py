@@ -753,13 +753,13 @@ def prewarm_ollama_model_async(base_url: str, model: str, *, force: bool = False
                     "stream": False,
                     "think": False,
                     "keep_alive": "60m",
-                    "options": {"temperature": 0.0, "num_predict": 1, "num_ctx": 4096},
+                    "options": {"temperature": 0.0, "num_predict": 8, "num_ctx": 4096},
                     "messages": [
                         {"role": "system", "content": _VISION_SYSTEM_PROMPT},
                         {"role": "user", "content": "GOAL: warmup\nACTIVE MONITOR: DISPLAY1\nRECENT STEPS: (warmup)"},
                     ],
                 },
-                timeout=95.0,
+                timeout=150.0,
             )
             with _PREWARM_LOCK:
                 _PREWARMED_AT[key] = time.monotonic()
@@ -1374,7 +1374,7 @@ def _resolve_target_app_status(
         )
     return (
         f"TARGET_APP_STATUS: NOT_OPEN ('{target}' is not in VISIBLE WINDOWS -> "
-        "emit press_key win to open Start menu; do NOT click another app)"
+        "emit launch_app with the matching name from INSTALLED APPS, or press_key win if not listed; do NOT click another app)"
     )
 
 
