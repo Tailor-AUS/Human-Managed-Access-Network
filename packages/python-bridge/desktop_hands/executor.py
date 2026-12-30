@@ -105,6 +105,15 @@ SAFE_LAUNCH_APPS: dict[str, dict[str, Any]] = {
         "exe_candidates": (r"%SystemRoot%\System32\notepad.exe",),
         "which_names": ("notepad.exe",),
     },
+    "paint": {
+        "display": "Paint",
+        "process_names": ("mspaint.exe",),
+        "exe_candidates": (
+            r"%LocalAppData%\Microsoft\WindowsApps\mspaint.exe",
+            r"%SystemRoot%\System32\mspaint.exe",
+        ),
+        "which_names": ("mspaint.exe",),
+    },
     "calculator": {
         "display": "Calculator",
         "process_names": ("calculatorapp.exe", "calc.exe"),
@@ -255,6 +264,10 @@ APP_CANONICAL_ALIASES: dict[str, str] = {
     "firefox": "firefox",
     "mozilla firefox": "firefox",
     "notepad": "notepad",
+    "paint": "paint",
+    "ms paint": "paint",
+    "mspaint": "paint",
+    "microsoft paint": "paint",
     "calculator": "calculator",
     "calc": "calculator",
     "explorer": "explorer",

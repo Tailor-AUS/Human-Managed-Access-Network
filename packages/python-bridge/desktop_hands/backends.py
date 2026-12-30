@@ -1244,6 +1244,7 @@ _VISION_SYSTEM_PROMPT: str = "\n".join(
         '- To highlight, point to, or show something WITHOUT clicking: ALWAYS emit {"action":"annotate_screen","monitor_id":"...","label":"...","box_norm":[x1,y1,x2,y2],"x":cx,"y":cy,"intent":"..."} (NEVER emit click!).',
         "- To open/launch/switch to an app (e.g. Chrome, Edge, Bambu Studio, Blender, Outlook, Notepad): check FOREGROUND and INSTALLED APPS first. If it matches a benign app in INSTALLED APPS, emit {\"action\":\"launch_app\",\"app_name\":\"<exact name from INSTALLED APPS>\",\"intent\":\"Open ...\"}. Do NOT return 'done' unless that app IS visibly open/foreground!",
         '- If the target app IS listed in VISIBLE WINDOWS, ALWAYS click its exact center=(cx,cy) (NEVER the top-left corner of box!) AND set "monitor_id" to that window\'s exact monitor_id (e.g. "DISPLAY2") — or call launch_app.',
+        "- Once the target app IS the FOREGROUND window on ACTIVE MONITOR, DO NOT click it again just to focus it — proceed directly to the user's task (e.g. drag_and_drop strokes to draw on a Paint canvas, type_text to write, or click the specific UI button).",
         "- If the target app is NOT listed in VISIBLE WINDOWS (ignore chat/document mentions of the app name):",
         '    * When start_menu_open=False: emit {"action":"press_key","key":"win","intent":"Open Start menu"} (NEVER type into an unrelated app!).',
         "    * Only when start_menu_open=True: emit type_text with the app name and press_enter=true to search and launch it in one step.",

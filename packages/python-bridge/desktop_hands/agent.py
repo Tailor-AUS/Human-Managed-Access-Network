@@ -1038,10 +1038,12 @@ class DesktopAgentRunner:
                         action.monitor_id,
                         (action.x_norm // 10) if action.x_norm is not None else None,
                         (action.y_norm // 10) if action.y_norm is not None else None,
+                        (action.end_x_norm // 10) if action.end_x_norm is not None else None,
+                        (action.end_y_norm // 10) if action.end_y_norm is not None else None,
                         (action.key or "").lower(),
                         action.text or "",
                     )
-                    if steps_in_run > 1 and act_sig == last_action_sig and sample.change_ratio < 0.005:
+                    if steps_in_run > 1 and act_sig == last_action_sig and sample.change_ratio < 0.0002:
                         repeat_noop_count += 1
                         if repeat_noop_count >= 2:
                             self._finish_state(
@@ -1168,9 +1170,17 @@ class DesktopAgentRunner:
                         self._finish_state(task_id, "paused", TaskStatus.PAUSED, msg)
                         return
 
-                    # Executed cleanly!
+                    # Executed cleanly! Follow cross-monitor actions automatically so next observation
+                    # captures the monitor where the action actually landed (e.g. DISPLAY1 -> DISPLAY2).
                     reobserve_retries = 0
                     force_fresh_capture = True
+                    if action.monitor_id and action.monitor_id != mon_id:
+                        target_m = _resolve_monitor_safe(topo, action.monitor_id)
+                        if target_m.monitor_id != mon_id:
+                            mon_id = target_m.monitor_id
+                            with self._lock:
+                                self._monitor_id = mon_id
+                            self._history_lines.append(f"Switched active observation to {mon_id}")
                     self._history_lines.append(
                         f"Step {self._step_count}: {action.kind.value} ({action.intent or 'ok'}) -> executed"
                     )
@@ -1227,6 +1237,18 @@ class DesktopAgentRunner:
                             break
                         if not self._sleep_interruptible(0.1, run_abort):
                             return
+                    # Follow the launched app onto whichever monitor its window actually appeared on
+                    if proc_names:
+                        vis_post = list_visible_windows(topo, limit=18)
+                        for w in vis_post:
+                            if (w.get("process_name") or "").lower() in proc_names and w.get("monitor_id"):
+                                target_m = _resolve_monitor_safe(topo, str(w["monitor_id"]))
+                                if target_m.monitor_id != mon_id:
+                                    mon_id = target_m.monitor_id
+                                    with self._lock:
+                                        self._monitor_id = mon_id
+                                    self._history_lines.append(f"Followed {disp} onto {mon_id}")
+                                break
                     # If the user's goal was purely opening/switching to that app, finish cleanly now!
                     if _is_app_launch_goal(goal):
                         self._finish_state(

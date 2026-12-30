@@ -553,4 +553,83 @@ def test_whisper_cudnn_probe_guards_against_missing_symbol(monkeypatch):
     assert _cudnn_supports_ctranslate2_cuda() is True
 
 
+def test_cross_monitor_click_auto_switches_active_observation_monitor(isolated_desktop_service, monkeypatch):
+    import time
+    from desktop_hands.actions import ActionKind, DesktopAction
+    from desktop_hands.backends import AgentProposal, AgentStepPlan
+    from desktop_hands.coordinates import MonitorInfo, Rect, build_topology_from_monitors
+    from desktop_hands.policy import ForegroundContext
+
+    svc, _pings, _tmp = isolated_desktop_service
+    svc.set_mode({"armed_mode": "armed_guarded"})
+    dual_topo = build_topology_from_monitors(
+        [
+            MonitorInfo("DISPLAY1", r"\\.\DISPLAY1", True, Rect(0, 0, 3440, 1440), Rect(0, 0, 3440, 1392)),
+            MonitorInfo("DISPLAY2", r"\\.\DISPLAY2", False, Rect(0, -1440, 3440, 1440), Rect(0, -1440, 3440, 1392)),
+        ]
+    )
+    monkeypatch.setattr(svc, "_refresh_topology", lambda: dual_topo)
+    monkeypatch.setattr(
+        "desktop_hands.agent.check_backend_readiness",
+        lambda *_a, **_kw: {"ready": True, "provider": "local_ollama"},
+    )
+    monkeypatch.setattr(
+        "desktop_hands.agent.list_safe_installed_app_names",
+        lambda **_kw: ["Paint"],
+    )
+    monkeypatch.setattr(
+        "desktop_hands.service.inspect_foreground_window",
+        lambda: (ForegroundContext(hwnd=1, pid=1, process_name="mspaint.exe", window_title="Paint"), 0.1),
+    )
+
+    observed_monitors: list[str] = []
+
+    def _fake_plan(**kwargs):
+        mon_id = kwargs["monitor_id"]
+        observed_monitors.append(mon_id)
+        if len(observed_monitors) == 1:
+            return AgentStepPlan(
+                proposals=[
+                    AgentProposal(
+                        control="action",
+                        action=DesktopAction(
+                            kind=ActionKind.CLICK,
+                            monitor_id="DISPLAY2",
+                            x_norm=748,
+                            y_norm=485,
+                            intent="Focus Paint on DISPLAY2",
+                        ),
+                        message="Focus Paint on DISPLAY2",
+                        monitor_id="DISPLAY2",
+                    )
+                ],
+                model_used="gemma4:26b",
+                provider_used="local_ollama",
+                infer_ms=420.0,
+            )
+        return AgentStepPlan(
+            proposals=[AgentProposal(control="done", message="Ready on DISPLAY2", monitor_id=mon_id)],
+            model_used="gemma4:26b",
+            provider_used="local_ollama",
+            infer_ms=380.0,
+        )
+
+    monkeypatch.setattr(svc.agent._backend, "plan_next_step", _fake_plan)
+    monkeypatch.setattr(
+        svc.executor,
+        "execute",
+        lambda *_a, **_kw: type(
+            "Res", (), {"executed": True, "interrupted": False, "elapsed_ms": 1.0, "detail": "ok", "target_px": (2573, -742)}
+        )(),
+    )
+
+    svc.run_agent_task({"goal": "draw a happy face in paint", "monitor_id": "DISPLAY1"})
+    for _ in range(120):
+        if svc.agent.get_status()["state"] != "running":
+            break
+        time.sleep(0.025)
+    assert svc.agent.get_status()["state"] == "completed"
+    assert observed_monitors == ["DISPLAY1", "DISPLAY2"]
+
+
 
