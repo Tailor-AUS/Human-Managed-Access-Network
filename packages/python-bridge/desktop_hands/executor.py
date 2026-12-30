@@ -620,8 +620,29 @@ class Win32InputExecutor:
                 self._record_cursor()
                 time.sleep(0.025)
             text = action.text or ""
-            inputs = _build_type_text_inputs(text, press_enter=action.press_enter)
-            sent_count = _send_inputs(inputs) if inputs else 1
+            is_start_search = (action.expected_process or "").lower() in (
+                "searchhost.exe",
+                "startmenuexperiencehost.exe",
+                "searchapp.exe",
+            )
+            if action.press_enter and is_start_search and text:
+                # Type into Windows Start Search first, pause ~350ms for top match to populate, then Enter
+                text_inputs = _build_type_text_inputs(text, press_enter=False)
+                sent_count = _send_inputs(text_inputs) if text_inputs else 1
+                if sent_count > 0:
+                    deadline = time.monotonic() + 0.35
+                    aborted = False
+                    while time.monotonic() < deadline:
+                        if abort_event is not None and abort_event.is_set():
+                            aborted = True
+                            break
+                        time.sleep(0.02)
+                    if not aborted:
+                        enter_inputs = _build_type_text_inputs("", press_enter=True)
+                        sent_count += _send_inputs(enter_inputs) if enter_inputs else 0
+            else:
+                inputs = _build_type_text_inputs(text, press_enter=action.press_enter)
+                sent_count = _send_inputs(inputs) if inputs else 1
         elif kind == ActionKind.WAIT:
             remaining_s = min(action.wait_ms, 5000) / 1000.0
             deadline = time.monotonic() + remaining_s

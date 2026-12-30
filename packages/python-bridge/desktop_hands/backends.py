@@ -1062,7 +1062,7 @@ _VISION_SYSTEM_PROMPT: str = "\n".join(
         '- If the target app IS listed in VISIBLE WINDOWS, ALWAYS click its exact center=(cx,cy) (NEVER the top-left corner of box!) AND set "monitor_id" to that window\'s exact monitor_id (e.g. "DISPLAY2").',
         "- If the target app is NOT listed in VISIBLE WINDOWS (ignore chat/document mentions of the app name):",
         '    * When start_menu_open=False: emit {"action":"press_key","key":"win","intent":"Open Start menu"} (NEVER type into an unrelated app!).',
-        "    * Only when start_menu_open=True: first type the app name with press_enter=false, then on the next step press enter.",
+        "    * Only when start_menu_open=True: emit type_text with the app name and press_enter=true to search and launch it in one step.",
         "- If RECENT STEPS says the previous action caused no screen change, DO NOT repeat the exact same action; try a different target, shortcut, or request_high_res_crop.",
         "- Never bypass UAC/Bitdefender/password managers; use yield_to_user instead.",
         "- For small text, use request_high_res_crop(x, y).",
@@ -1126,16 +1126,24 @@ def _resolve_target_app_status(
     visible_windows: list[dict[str, Any]],
     foreground_desc: str,
 ) -> str | None:
-    """For open/launch/switch goals, ground whether the target app is actually open by process name."""
-    m = re.match(
-        r"^\s*(?:open|launch|start|switch\s+to|focus|go\s+to)\s+(?:the\s+)?([a-z0-9][a-z0-9 ._-]{1,36}?)\s*$",
-        (goal or "").strip().lower(),
-    )
-    if not m:
+    """For open/launch/switch goals (including punctuated/repeated voice transcripts), ground by process name."""
+    # Normalize spoken punctuation ("Open, edge, open edge." -> "open edge open edge")
+    cleaned = re.sub(r"[.,!?;:]+", " ", (goal or "").lower())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
         return None
-    target = re.sub(r"\s+", " ", m.group(1)).strip()
-    if not target or any(
-        bad in target for bad in ("taskbar", "window", "tab", "file", "folder", "link", "url", "page", "menu")
+    matches = list(
+        re.finditer(
+            r"\b(?:open|launch|start|switch\s+to|focus|go\s+to)\s+(?:the\s+)?([a-z0-9][a-z0-9 ._-]{1,36}?)(?=\s+(?:open|launch|start|switch\s+to|focus|go\s+to)\b|$)",
+            cleaned,
+        )
+    )
+    if not matches:
+        return None
+    # Use the final command clause when speech repeats ("open edge open edge")
+    target = re.sub(r"\s+", " ", matches[-1].group(1)).strip()
+    if not target or len(target.split()) > 3 or any(
+        bad in target for bad in ("taskbar", "window", "tab", "file", "folder", "link", "url", "page", "menu", "without", "click")
     ):
         return None
 
@@ -1175,8 +1183,7 @@ def _resolve_target_app_status(
 
     if "start_menu_open=true" in (foreground_desc or "").lower():
         return (
-            f"TARGET_APP_STATUS: NOT_OPEN (Start menu is open -> type '{target}' if not yet typed, "
-            "or press enter if already typed)"
+            f"TARGET_APP_STATUS: NOT_OPEN (Start menu is open -> emit type_text text='{target}' with press_enter=true to launch)"
         )
     return (
         f"TARGET_APP_STATUS: NOT_OPEN ('{target}' is not in VISIBLE WINDOWS -> "
