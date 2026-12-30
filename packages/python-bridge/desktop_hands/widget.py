@@ -110,6 +110,65 @@ def next_primary_armed_mode(current_mode: str) -> str:
     return "dry_run" if current_mode == "armed_guarded" else "armed_guarded"
 
 
+BRAIN_PRESETS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "gemini_35",
+        "label": "Gemini 3.5 CU",
+        "provider": "gemini_direct",
+        "model": "gemini-3.5-flash-lite",
+        "allow_cloud": True,
+        "priority_tier": True,
+    },
+    {
+        "id": "gemini_31",
+        "label": "Gemini 3.1 <1s",
+        "provider": "gemini_direct",
+        "model": "gemini-3.1-flash-lite",
+        "allow_cloud": True,
+        "priority_tier": True,
+    },
+    {
+        "id": "gemini_helium",
+        "label": "Gemini Helium",
+        "provider": "gemini_direct",
+        "model": "gemini-helium",
+        "allow_cloud": True,
+        "priority_tier": True,
+    },
+    {
+        "id": "local",
+        "label": "Local Gemma",
+        "provider": "local_ollama",
+        "model": "gemma4:latest",
+        "allow_cloud": False,
+        "priority_tier": False,
+    },
+)
+
+
+def next_brain_preset(provider: str, model: str) -> dict[str, Any]:
+    """Cycle cleanly through Gemini 3.5 CU -> Gemini 3.1 <1s -> Helium -> Local."""
+    cur_p = (provider or "").lower()
+    cur_m = (model or "").lower()
+    if cur_p == "local_ollama":
+        return BRAIN_PRESETS[0]  # Jump straight to Gemini 3.5 CU on first click!
+    for idx, preset in enumerate(BRAIN_PRESETS):
+        if preset["provider"] == cur_p and preset["model"].lower() == cur_m:
+            return BRAIN_PRESETS[(idx + 1) % len(BRAIN_PRESETS)]
+    return BRAIN_PRESETS[0]
+
+
+def format_brain_label(provider: str, model: str) -> str:
+    cur_p = (provider or "").lower()
+    cur_m = (model or "").lower()
+    if cur_p == "local_ollama":
+        return "Local"
+    for preset in BRAIN_PRESETS:
+        if preset["provider"] == cur_p and preset["model"].lower() == cur_m:
+            return str(preset["label"])
+    return model or provider or "Local"
+
+
 # ── Loopback HTTP Client ────────────────────────────────────────────
 
 
@@ -191,6 +250,27 @@ class WidgetBridgeClient:
 
     def stop(self, reason: str = "Stopped from .HMAN floating widget") -> dict[str, Any]:
         r = self._client.post("/api/desktop/stop", json={"reason": reason}, timeout=5.0)
+        r.raise_for_status()
+        return r.json()
+
+    def update_backend(
+        self,
+        *,
+        provider: str,
+        fast_action_model: str,
+        allow_cloud_escalation: bool,
+        priority_tier: bool = True,
+    ) -> dict[str, Any]:
+        r = self._client.post(
+            "/api/desktop/backend",
+            json={
+                "allow_cloud_escalation": allow_cloud_escalation,
+                "provider": provider,
+                "fast_action_model": fast_action_model,
+                "priority_tier": priority_tier,
+            },
+            timeout=8.0,
+        )
         r.raise_for_status()
         return r.json()
 
@@ -639,7 +719,7 @@ class HmanClippyWidget:
             cursor="hand2",
         ).pack(side="right")
 
-        # Compact Footer Strip (Gates + Overlay + Quit)
+        # Compact Footer Strip (Gates + Brain + Overlay + Quit)
         foot = tk.Frame(b_inner, bg=self.BG)
         foot.pack(fill="x")
         self.gates_lbl = tk.Label(
@@ -661,14 +741,14 @@ class HmanClippyWidget:
             activeforeground=self.RED,
             relief="flat",
             bd=0,
-            padx=5,
+            padx=4,
             font=("Segoe UI", 7, "bold"),
             cursor="hand2",
         ).pack(side="right")
 
         self.overlay_btn = tk.Button(
             foot,
-            text="Overlay: OFF",
+            text="OV:OFF",
             command=self._toggle_overlay,
             bg=self.BG,
             fg=self.MUTED,
@@ -676,11 +756,28 @@ class HmanClippyWidget:
             activeforeground=self.TEXT,
             relief="flat",
             bd=0,
-            padx=6,
+            padx=4,
             font=("Segoe UI", 7, "bold"),
             cursor="hand2",
         )
-        self.overlay_btn.pack(side="right", padx=(0, 4))
+        self.overlay_btn.pack(side="right", padx=(0, 3))
+
+        self.brain_btn = tk.Button(
+            foot,
+            text="Brain: Local",
+            command=self._cycle_brain,
+            bg="#1e293b",
+            fg=self.CYAN,
+            activebackground="#334155",
+            activeforeground=self.TEXT,
+            relief="flat",
+            bd=0,
+            padx=6,
+            pady=1,
+            font=("Segoe UI", 7, "bold"),
+            cursor="hand2",
+        )
+        self.brain_btn.pack(side="right", padx=(0, 4))
 
         self._apply_win32_style(self.root)
         self._apply_win32_style(self.bubble)
@@ -832,6 +929,28 @@ class HmanClippyWidget:
 
         self._post_bg(_work)
 
+    def _cycle_brain(self) -> None:
+        backend = (self._state or {}).get("backend") or {}
+        cur_p = str(backend.get("provider") or "local_ollama")
+        cur_m = str(backend.get("fast_action_model") or "")
+        nxt = next_brain_preset(cur_p, cur_m)
+        self._set_notice(f"Switching brain -> {nxt['label']}…", ttl_s=4.0)
+
+        def _work() -> None:
+            try:
+                res = self.client.update_backend(
+                    provider=str(nxt["provider"]),
+                    fast_action_model=str(nxt["model"]),
+                    allow_cloud_escalation=bool(nxt["allow_cloud"]),
+                    priority_tier=bool(nxt["priority_tier"]),
+                )
+                self._ui_queue.put(("state", res.get("state")))
+                self._ui_queue.put(("notice", f"Brain: {nxt['label']}"))
+            except Exception as exc:
+                self._ui_queue.put(("notice", f"Brain switch failed: {exc}"))
+
+        self._post_bg(_work)
+
     def _toggle_overlay(self) -> None:
         cur = bool((self._state or {}).get("overlay_enabled", False))
 
@@ -957,7 +1076,18 @@ class HmanClippyWidget:
             self.mode_btn.configure(text="Dry Run", bg="#1e293b", fg=self.CYAN)
 
         ov = bool(st.get("overlay_enabled", False))
-        self.overlay_btn.configure(text=f"Overlay: {'ON' if ov else 'OFF'}", fg=self.CYAN if ov else self.MUTED)
+        self.overlay_btn.configure(text=f"OV:{'ON' if ov else 'OFF'}", fg=self.CYAN if ov else self.MUTED)
+
+        backend = st.get("backend") or {}
+        b_prov = str(backend.get("provider") or "local_ollama")
+        b_mod = str(backend.get("fast_action_model") or "")
+        b_lbl = format_brain_label(b_prov, b_mod)
+        is_cloud = b_prov != "local_ollama"
+        self.brain_btn.configure(
+            text=f"Brain: {b_lbl}",
+            bg="#1e3a5f" if is_cloud else "#1e293b",
+            fg="#38bdf8" if is_cloud else self.MUTED,
+        )
 
         g5 = st.get("five_gates") or {}
         g5_enrolled = bool(g5.get("gate5_enrolled", False))

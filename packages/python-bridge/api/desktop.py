@@ -177,6 +177,7 @@ class BackendIn(BaseModel):
     precision_action_model: Optional[str] = None
     voice_live_model: Optional[str] = None
     custom_base_url: Optional[str] = None
+    priority_tier: Optional[bool] = None
 
 
 class LiveStartIn(BaseModel):

@@ -83,7 +83,13 @@ app = FastAPI(title=".HMAN Member Bridge", version="0.1.0", lifespan=lifespan)
 # Allowed origins:
 #   dev (localhost)
 #   anything listed in HMAN_ALLOWED_ORIGINS (comma-separated) for production
-_default_origins = ["http://localhost:5173", "http://localhost:5174", "http://127.0.0.1:5173"]
+_default_origins = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:5173",
+    "http://localhost:5174",
+    "http://127.0.0.1:5173",
+]
 _extra = os.environ.get("HMAN_ALLOWED_ORIGINS", "").strip()
 _allowed_origins = _default_origins + [o.strip() for o in _extra.split(",") if o.strip()]
 

@@ -106,7 +106,7 @@ class DesktopHandsService:
         hman_root = data_root or resolve_hman_data_dir()
         hands_root = hman_root / "desktop_hands"
         hands_root.mkdir(parents=True, exist_ok=True)
-        load_visor_dotenv(hands_root)
+        load_visor_dotenv(hands_root, include_host_fallback=(data_root is None))
 
         self.config = VisorConfig(
             workspace_root=hands_root,
@@ -397,6 +397,7 @@ class DesktopHandsService:
             "backend": {
                 "provider": self.config.models.provider.value,
                 "allow_cloud_escalation": self.config.models.allow_cloud_escalation,
+                "priority_tier": self.config.models.priority_tier,
                 "voice_live_model": self.config.models.voice_live_model,
                 "fast_action_model": self.config.models.fast_action_model,
                 "precision_action_model": self.config.models.precision_action_model,
@@ -1150,6 +1151,8 @@ class DesktopHandsService:
             self.config.models.voice_live_model = str(params["voice_live_model"])
         if "custom_base_url" in params and params["custom_base_url"] is not None:
             self.config.models.custom_base_url = str(params["custom_base_url"]).strip() or None
+        if "priority_tier" in params and params["priority_tier"] is not None:
+            self.config.models.priority_tier = bool(params["priority_tier"])
         readiness = check_backend_readiness(self.config.models, force_refresh=True)
         if (
             readiness.get("ready")

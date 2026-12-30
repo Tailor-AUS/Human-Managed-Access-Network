@@ -190,6 +190,59 @@ SAFE_LAUNCH_APPS: dict[str, dict[str, Any]] = {
         ),
         "which_names": (),
     },
+    "bambu": {
+        "display": "Bambu Studio",
+        "process_names": ("bambu-studio.exe",),
+        "exe_candidates": (
+            r"%ProgramFiles%\Bambu Studio\bambu-studio.exe",
+            r"%ProgramFiles(x86)%\Bambu Studio\bambu-studio.exe",
+            r"%LocalAppData%\Programs\Bambu Studio\bambu-studio.exe",
+        ),
+        "which_names": ("bambu-studio.exe",),
+    },
+    "blender": {
+        "display": "Blender",
+        "process_names": ("blender.exe", "blender-launcher.exe"),
+        "exe_candidates": (
+            r"%ProgramFiles%\Blender Foundation\Blender 5.3\blender-launcher.exe",
+            r"%ProgramFiles%\Blender Foundation\Blender 5.3\blender.exe",
+            r"%ProgramFiles%\Blender Foundation\Blender 4.3\blender-launcher.exe",
+        ),
+        "which_names": ("blender.exe",),
+    },
+    "cursor": {
+        "display": "Cursor",
+        "process_names": ("cursor.exe",),
+        "exe_candidates": (
+            r"%ProgramFiles%\cursor\Cursor.exe",
+            r"%LocalAppData%\Programs\cursor\Cursor.exe",
+        ),
+        "which_names": (),
+    },
+    "beeper": {
+        "display": "Beeper",
+        "process_names": ("beeper.exe",),
+        "exe_candidates": (r"%LocalAppData%\Programs\BeeperTexts\Beeper.exe",),
+        "which_names": (),
+    },
+    "antigravity": {
+        "display": "Antigravity",
+        "process_names": ("antigravity.exe",),
+        "exe_candidates": (r"%LocalAppData%\Programs\Antigravity\Antigravity.exe",),
+        "which_names": (),
+    },
+    "github": {
+        "display": "GitHub Desktop",
+        "process_names": ("githubdesktop.exe",),
+        "exe_candidates": (r"%LocalAppData%\GitHubDesktop\GitHubDesktop.exe",),
+        "which_names": (),
+    },
+    "gemini": {
+        "display": "Gemini",
+        "process_names": ("gemini.exe",),
+        "exe_candidates": (r"%LocalAppData%\Google\Gemini\Gemini.exe",),
+        "which_names": (),
+    },
 }
 
 APP_CANONICAL_ALIASES: dict[str, str] = {
@@ -223,31 +276,277 @@ APP_CANONICAL_ALIASES: dict[str, str] = {
     "claude": "claude",
     "slack": "slack",
     "spotify": "spotify",
+    "bambu": "bambu",
+    "bambu lab": "bambu",
+    "bambu labs": "bambu",
+    "bambulab": "bambu",
+    "bambu studio": "bambu",
+    "bambustudio": "bambu",
+    "bamboo": "bambu",
+    "bamboo lab": "bambu",
+    "bamboo studio": "bambu",
+    "blender": "blender",
+    "blender 3d": "blender",
+    "cursor": "cursor",
+    "beeper": "beeper",
+    "antigravity": "antigravity",
+    "github": "github",
+    "github desktop": "github",
+    "gemini": "gemini",
 }
+
+# Hard denylist for Start Menu shortcut resolution: never auto-launch shells,
+# admin tools, antivirus/security surfaces, password managers, or uninstallers.
+_BLOCKED_LAUNCH_EXE_NAMES: frozenset[str] = frozenset(
+    {
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "wt.exe",
+        "windowsterminal.exe",
+        "git-bash.exe",
+        "git-cmd.exe",
+        "bash.exe",
+        "wsl.exe",
+        "wscript.exe",
+        "cscript.exe",
+        "mshta.exe",
+        "msiexec.exe",
+        "regedit.exe",
+        "taskmgr.exe",
+        "mmc.exe",
+        "control.exe",
+        "cleanmgr.exe",
+        "appverif.exe",
+        "consent.exe",
+        "credentialuibroker.exe",
+        "seccenter.exe",
+        "bdagent.exe",
+        "bdservicehost.exe",
+        "bdvpnuiapp.exe",
+        "obk.exe",
+        "msmpeng.exe",
+        "sechealthui.exe",
+        "1password.exe",
+        "bitwarden.exe",
+        "keepass.exe",
+        "keepassxc.exe",
+        "chrome_proxy.exe",
+        "msedge_proxy.exe",
+        "uninstall.exe",
+        "unins000.exe",
+        "setup.exe",
+        "update.exe",
+    }
+)
+
+_BLOCKED_LAUNCH_NAME_TOKENS: tuple[str, ...] = (
+    "uninstall",
+    "unins",
+    "bitdefender",
+    "defender",
+    "windows security",
+    "safepay",
+    "powershell",
+    "command prompt",
+    "registry",
+    "task manager",
+    "1password",
+    "bitwarden",
+    "keepass",
+    "credential",
+    "administrative",
+    "verifier",
+    "installer",
+    "readme",
+    "manual",
+    "license",
+    "website",
+)
+
+_START_MENU_CACHE_LOCK = threading.Lock()
+_START_MENU_CACHE_TS: float = 0.0
+_START_MENU_CACHE: dict[str, dict[str, Any]] = {}
+_START_MENU_CACHE_TTL_S: float = 300.0
+
+
+def _is_blocked_launch_target(name: str, exe_path: Path | str) -> bool:
+    """Return True if an app name or binary violates safe-launch boundaries."""
+    low_name = (name or "").strip().lower()
+    low_path = str(exe_path or "").strip().lower()
+    exe_name = Path(low_path).name if low_path else ""
+    if exe_name in _BLOCKED_LAUNCH_EXE_NAMES:
+        return True
+    if any(tok in low_name for tok in _BLOCKED_LAUNCH_NAME_TOKENS):
+        return True
+    if any(tok in exe_name for tok in ("uninstall", "unins", "setup", "bitdefender", "powershell", "regedit")):
+        return True
+    if any(tok in low_path for tok in ("\\bitdefender\\", "\\windows defender\\")):
+        return True
+    return False
+
+
+def discover_start_menu_apps(*, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
+    """Read-only cached index of benign installed Windows Start Menu .lnk desktop apps."""
+    global _START_MENU_CACHE_TS, _START_MENU_CACHE
+    now = time.monotonic()
+    with _START_MENU_CACHE_LOCK:
+        if not force_refresh and _START_MENU_CACHE and (now - _START_MENU_CACHE_TS) < _START_MENU_CACHE_TTL_S:
+            return dict(_START_MENU_CACHE)
+
+    discovered: dict[str, dict[str, Any]] = {}
+    roots = [
+        Path(os.path.expandvars(r"%ProgramData%\Microsoft\Windows\Start Menu\Programs")),
+        Path(os.path.expandvars(r"%AppData%\Microsoft\Windows\Start Menu\Programs")),
+    ]
+    com_initialized = False
+    try:
+        import pythoncom
+        import win32com.client
+
+        pythoncom.CoInitialize()
+        com_initialized = True
+        shell = win32com.client.Dispatch("WScript.Shell")
+        for root in roots:
+            if not root.exists():
+                continue
+            for lnk in root.rglob("*.lnk"):
+                stem = lnk.stem.strip()
+                if not stem:
+                    continue
+                try:
+                    sc = shell.CreateShortcut(str(lnk))
+                    tgt_raw = (sc.TargetPath or "").strip()
+                    args_raw = (sc.Arguments or "").strip()
+                except Exception:
+                    continue
+                # Skip shortcuts requiring custom arguments (e.g. PWAs, shell scripts)
+                if args_raw or not tgt_raw.lower().endswith(".exe"):
+                    continue
+                tgt_path = Path(tgt_raw)
+                if not tgt_path.is_file():
+                    continue
+                if _is_blocked_launch_target(stem, tgt_path):
+                    continue
+                key = re.sub(r"\s+", " ", stem.lower()).strip()
+                if key not in discovered:
+                    discovered[key] = {
+                        "display": stem,
+                        "process_names": (tgt_path.name.lower(),),
+                        "exe_path": tgt_path,
+                    }
+    except Exception:
+        pass
+    finally:
+        if com_initialized:
+            try:
+                import pythoncom
+
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
+
+    with _START_MENU_CACHE_LOCK:
+        _START_MENU_CACHE = discovered
+        _START_MENU_CACHE_TS = time.monotonic()
+    return dict(discovered)
+
+
+def list_safe_installed_app_names(limit: int = 60) -> list[str]:
+    """Return sorted display names of benign installed Windows apps for AI reasoning context."""
+    seen: dict[str, str] = {}
+    for spec in SAFE_LAUNCH_APPS.values():
+        disp = str(spec["display"])
+        if resolve_safe_app_executable(disp.lower()) is not None or any(
+            Path(os.path.expandvars(c)).is_file() for c in spec.get("exe_candidates", ())
+        ):
+            seen[disp.lower()] = disp
+    for entry in discover_start_menu_apps().values():
+        disp = str(entry["display"])
+        seen.setdefault(disp.lower(), disp)
+    return sorted(seen.values(), key=str.lower)[: max(1, int(limit))]
+
+
+def resolve_safe_app_spec(app_key: str) -> dict[str, Any] | None:
+    """Resolve either a curated allowlist key or a verified benign Start Menu app."""
+    norm = re.sub(r"\s+", " ", (app_key or "").strip().lower())
+    if not norm:
+        return None
+    if _is_blocked_launch_target(norm, norm):
+        return None
+
+    # 1. Curated first-party & common productivity allowlist
+    canon = APP_CANONICAL_ALIASES.get(norm, norm)
+    spec = SAFE_LAUNCH_APPS.get(canon)
+    if spec is not None:
+        return spec
+
+    # 2. Safe installed Start Menu .lnk lookup (exact -> prefix -> distinctive token match)
+    sm_apps = discover_start_menu_apps()
+    if norm in sm_apps:
+        return sm_apps[norm]
+    for k, entry in sm_apps.items():
+        if k.startswith(norm + " ") or k == norm:
+            return entry
+    # Distinctive token fallback (e.g. "bambu lab" -> "bambu studio", "epic games" -> "epic games launcher")
+    stop_words = {"the", "app", "lab", "labs", "pro", "studio", "desktop", "edition", "viewer", "client", "for", "windows"}
+    q_tokens = [t for t in re.findall(r"[a-z0-9]+", norm) if len(t) >= 4 and t not in stop_words]
+    if q_tokens:
+        best_entry: dict[str, Any] | None = None
+        best_score = 0
+        for k, entry in sm_apps.items():
+            k_tokens = set(re.findall(r"[a-z0-9]+", k))
+            overlap = sum(1 for t in q_tokens if t in k_tokens)
+            if overlap > best_score:
+                best_score = overlap
+                best_entry = entry
+        if best_entry is not None and best_score >= 1:
+            return best_entry
+    return None
+
+
+def is_safe_launch_app(app_key: str | None) -> bool:
+    """Return True iff `app_key` maps to a benign allowlisted or non-blocked Start Menu app."""
+    if not app_key:
+        return False
+    norm = re.sub(r"\s+", " ", app_key.strip().lower())
+    if _is_blocked_launch_target(norm, norm):
+        return False
+    if APP_CANONICAL_ALIASES.get(norm, norm) in SAFE_LAUNCH_APPS:
+        return True
+    return resolve_safe_app_spec(norm) is not None
 
 
 def resolve_safe_app_executable(app_key: str) -> Path | None:
-    """Resolve a strictly allowlisted app key to a verified local .exe path."""
-    spec = SAFE_LAUNCH_APPS.get((app_key or "").strip().lower())
+    """Resolve a strictly vetted app key to a verified local .exe path."""
+    spec = resolve_safe_app_spec(app_key)
     if spec is None:
         return None
+    direct_exe = spec.get("exe_path")
+    if isinstance(direct_exe, Path) and direct_exe.is_file() and direct_exe.suffix.lower() == ".exe":
+        if not _is_blocked_launch_target(str(spec.get("display") or app_key), direct_exe):
+            return direct_exe
     for raw_cand in spec.get("exe_candidates", ()):
         expanded = Path(os.path.expandvars(raw_cand))
         if expanded.is_file() and expanded.suffix.lower() == ".exe":
-            return expanded
+            if not _is_blocked_launch_target(str(spec.get("display") or app_key), expanded):
+                return expanded
     for name in spec.get("which_names", ()):
         found = shutil.which(name)
         if found and found.lower().endswith(".exe") and Path(found).is_file():
-            return Path(found)
+            p = Path(found)
+            if not _is_blocked_launch_target(str(spec.get("display") or app_key), p):
+                return p
     return None
 
 
 def parse_direct_app_launch_goal(goal: str) -> tuple[str, bool] | None:
-    """Parse pure app-launch goals (typed or spoken) into (canonical_app_key, force_new_window).
+    """Parse pure app-launch goals (typed or spoken) into (app_key, force_new_window).
 
     Handles punctuation and spoken repetitions like 'Open, edge, open edge.',
-    'open an edge browser', 'please open microsoft edge', or 'open a new edge window'.
-    Returns None for multi-step goals (e.g. 'open edge and go to xero.com') or unknown apps.
+    'open an edge browser', 'open bambu lab', or 'open a new edge window'.
+    Matches curated allowlist aliases first, then benign installed Start Menu apps.
+    Returns None for multi-step goals, blocked/security tools, or unknown phrases.
     """
     cleaned = re.sub(r"[.,!?;:]+", " ", (goal or "").lower())
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
@@ -280,11 +579,15 @@ def parse_direct_app_launch_goal(goal: str) -> tuple[str, bool] | None:
     phrase = re.sub(r"^(?:a|an|the|my)\s+", "", phrase).strip()
     phrase = re.sub(r"\s+(?:browser|app|application|window|program)$", "", phrase).strip()
     phrase = re.sub(r"\s+", " ", phrase).strip()
+    if not phrase or _is_blocked_launch_target(phrase, phrase):
+        return None
 
     canonical = APP_CANONICAL_ALIASES.get(phrase)
-    if not canonical:
-        return None
-    return canonical, force_new
+    if canonical:
+        return canonical, force_new
+    if resolve_safe_app_spec(phrase) is not None:
+        return phrase, force_new
+    return None
 
 
 def _focus_existing_app_window(process_names: tuple[str, ...]) -> bool:
@@ -503,7 +806,7 @@ def resolve_vk(key_name: str) -> tuple[int, bool]:
         return VK_MAP[raw.lower()]
     if norm in VK_MAP:
         return VK_MAP[norm]
-    # Common aliases emitted by Gemini Computer Use
+    # Common aliases emitted by Gemini Computer Use (including X11 keysyms)
     aliases = {
         "arrowup": "up",
         "arrowdown": "down",
@@ -511,8 +814,14 @@ def resolve_vk(key_name: str) -> tuple[int, bool]:
         "arrowright": "right",
         "page_up": "pageup",
         "page_down": "pagedown",
+        "prior": "pageup",
+        "next": "pagedown",
         "super": "win",
+        "super_l": "lwin",
+        "super_r": "rwin",
         "meta": "win",
+        "meta_l": "lwin",
+        "meta_r": "rwin",
         "cmd": "win",
         "command": "win",
         "control_l": "lctrl",
@@ -521,6 +830,8 @@ def resolve_vk(key_name: str) -> tuple[int, bool]:
         "shift_r": "rshift",
         "alt_l": "lalt",
         "alt_r": "ralt",
+        "kp_enter": "enter",
+        "iso_left_tab": "tab",
     }
     if norm in aliases:
         return VK_MAP[aliases[norm]]
@@ -921,7 +1232,7 @@ class Win32InputExecutor:
                 sent_count = _send_inputs(inputs) if inputs else 1
         elif kind == ActionKind.LAUNCH_APP:
             app_key = (action.app_name or "").strip().lower()
-            spec = SAFE_LAUNCH_APPS.get(app_key)
+            spec = resolve_safe_app_spec(app_key)
             if spec is None:
                 return ExecutionResult(
                     executed=False,

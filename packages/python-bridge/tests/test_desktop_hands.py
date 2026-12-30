@@ -192,10 +192,21 @@ def test_fastapi_desktop_router_and_bearer_auth_protection(isolated_desktop_serv
     try:
         client = TestClient(bridge_server.app)
 
-        # Missing Bearer token MUST return 401 on /api/desktop/*
+        # Missing Bearer token MUST return 401 on /api/desktop/* (both :5173 and :3000 allowed)
         r_unauth = client.get("/api/desktop/state", headers={"Origin": "http://localhost:5173"})
         assert r_unauth.status_code == 401
         assert r_unauth.headers.get("access-control-allow-origin") == "http://localhost:5173"
+
+        r_opt3000 = client.options(
+            "/api/desktop/mode",
+            headers={
+                "Origin": "http://localhost:3000",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        assert r_opt3000.status_code == 200
+        assert r_opt3000.headers.get("access-control-allow-origin") == "http://localhost:3000"
 
         headers = {"Authorization": "Bearer test-secret-token"}
         r_state = client.get("/api/desktop/state", headers=headers)
@@ -306,19 +317,25 @@ def test_direct_app_launch_parser_and_allowlist_policy():
     from desktop_hands.executor import parse_direct_app_launch_goal
     from desktop_hands.policy import ForegroundContext, PolicyVerdict, SafetyPolicyEngine
 
-    # Spoken & typed phrasing variants for Microsoft Edge
+    # Spoken & typed phrasing variants for Microsoft Edge and Bambu Lab / Studio
     assert parse_direct_app_launch_goal("open edge") == ("edge", False)
     assert parse_direct_app_launch_goal("Open, edge, open edge.") == ("edge", False)
     assert parse_direct_app_launch_goal("open an edge browser") == ("edge", False)
     assert parse_direct_app_launch_goal("open the edge browser") == ("edge", False)
     assert parse_direct_app_launch_goal("please open microsoft edge") == ("edge", False)
     assert parse_direct_app_launch_goal("open a new edge window") == ("edge", True)
+    assert parse_direct_app_launch_goal("open bambu lab") == ("bambu", False)
+    assert parse_direct_app_launch_goal("open bamboo lab") == ("bambu", False)
+    assert parse_direct_app_launch_goal("open bambu studio") == ("bambu", False)
+    assert parse_direct_app_launch_goal("open blender") == ("blender", False)
 
     # Multi-step or unsafe goals MUST NOT trigger direct launch fast-path
     assert parse_direct_app_launch_goal("open edge and go to xero.com") is None
     assert parse_direct_app_launch_goal("open powershell") is None
     assert parse_direct_app_launch_goal("open cmd") is None
+    assert parse_direct_app_launch_goal("open command prompt") is None
     assert parse_direct_app_launch_goal("open bitdefender") is None
+    assert parse_direct_app_launch_goal("open uninstall bambu studio") is None
 
     # Policy allows allowlisted LAUNCH_APP cleanly and blocks non-allowlisted apps
     engine = SafetyPolicyEngine()
@@ -336,15 +353,26 @@ def test_direct_app_launch_parser_and_allowlist_policy():
     assert engine.evaluate(edge_act, bd_fg).verdict == PolicyVerdict.BLOCK_AND_YIELD
 
 
-def test_open_edge_fast_path_executes_without_approval_in_armed_guarded(isolated_desktop_service, monkeypatch, tmp_path: Path):
+def test_ai_brain_tool_launch_app_executes_without_approval_in_armed_guarded(isolated_desktop_service, monkeypatch, tmp_path: Path):
     import time
-    from desktop_hands.actions import ActionKind
+    from desktop_hands.actions import ActionKind, DesktopAction
+    from desktop_hands.backends import AgentProposal, AgentStepPlan
+    from desktop_hands.executor import resolve_vk
     from desktop_hands.policy import ForegroundContext
 
+    # X11 keysyms emitted by Gemini Desktop Computer Use MUST resolve cleanly
+    assert resolve_vk("Super_L")[0] == 0x5B
+    assert resolve_vk("KP_Enter")[0] == 0x0D
+
     svc, _pings, _tmp = isolated_desktop_service
-    fake_exe = tmp_path / "msedge.exe"
-    fake_exe.write_bytes(b"")
-    monkeypatch.setattr("desktop_hands.agent.resolve_safe_app_executable", lambda k: fake_exe if k == "edge" else None)
+    monkeypatch.setattr(
+        "desktop_hands.agent.check_backend_readiness",
+        lambda *_a, **_kw: {"ready": True, "provider": "gemini_direct"},
+    )
+    monkeypatch.setattr(
+        "desktop_hands.agent.list_safe_installed_app_names",
+        lambda **_kw: ["Microsoft Edge", "Bambu Studio", "Blender 5.3"],
+    )
 
     fg_proc = {"name": "chrome.exe"}
 
@@ -354,6 +382,32 @@ def test_open_edge_fast_path_executes_without_approval_in_armed_guarded(isolated
     monkeypatch.setattr("desktop_hands.service.inspect_foreground_window", _fake_fg)
     monkeypatch.setattr("desktop_hands.agent.inspect_foreground_window", _fake_fg)
 
+    seen_installed_apps: list[list[str]] = []
+
+    def _fake_plan_next_step(**kwargs):
+        seen_installed_apps.append(list(kwargs.get("installed_apps") or []))
+        return AgentStepPlan(
+            proposals=[
+                AgentProposal(
+                    control="action",
+                    action=DesktopAction(
+                        kind=ActionKind.LAUNCH_APP,
+                        app_name="Bambu Studio",
+                        intent="Open Bambu Studio for 'open bambu lab'",
+                        monitor_id="DISPLAY1",
+                    ),
+                    message="Open Bambu Studio",
+                    monitor_id="DISPLAY1",
+                )
+            ],
+            thought_summary="Open Bambu Studio",
+            infer_ms=980.0,
+            model_used="gemini-3.5-flash-lite",
+            provider_used="gemini_direct",
+        )
+
+    monkeypatch.setattr(svc.agent._backend, "plan_next_step", _fake_plan_next_step)
+
     launched: list[str] = []
 
     def _fake_exec(action, _topo, *, dry_run=True, **_kw):
@@ -361,32 +415,34 @@ def test_open_edge_fast_path_executes_without_approval_in_armed_guarded(isolated
             return type("Res", (), {"executed": False, "interrupted": False, "elapsed_ms": 0.2, "detail": "dry_run", "target_px": None})()
         if action.kind == ActionKind.LAUNCH_APP:
             launched.append(str(action.app_name))
-            fg_proc["name"] = "msedge.exe"
-            return type("Res", (), {"executed": True, "interrupted": False, "elapsed_ms": 1.2, "detail": "Launched Microsoft Edge.", "target_px": None})()
+            fg_proc["name"] = "bambu-studio.exe"
+            return type("Res", (), {"executed": True, "interrupted": False, "elapsed_ms": 1.2, "detail": "Launched Bambu Studio.", "target_px": None})()
         raise AssertionError(f"Unexpected action: {action}")
 
     monkeypatch.setattr(svc.executor, "execute", _fake_exec)
 
-    # 1. In dry_run, "open edge" previews cleanly and launches NOTHING
-    svc.run_agent_task({"goal": "open edge"})
-    for _ in range(40):
+    # 1. In dry_run, AI plans launch_app("Bambu Studio") and previews cleanly with zero OS launch
+    svc.run_agent_task({"goal": "open bambu lab"})
+    for _ in range(80):
         if svc.agent.get_status()["state"] != "running":
             break
         time.sleep(0.025)
     assert svc.agent.get_status()["state"] == "dry_run_preview"
     assert launched == []
+    assert seen_installed_apps and "Bambu Studio" in seen_installed_apps[0]
 
-    # 2. In armed_guarded, "Open, edge, open edge." launches Edge directly with ZERO confirmation prompts!
+    # 2. In armed_guarded, AI brain launches Bambu Studio directly with ZERO confirmation prompts!
     svc.set_mode({"armed_mode": "armed_guarded"})
-    svc.run_agent_task({"goal": "Open, edge, open edge.", "source_modality": "voice"})
-    for _ in range(60):
+    svc.run_agent_task({"goal": "open bambu lab", "source_modality": "voice"})
+    for _ in range(80):
         if svc.agent.get_status()["state"] != "running":
             break
         time.sleep(0.025)
     st = svc.agent.get_status()
     assert st["state"] == "completed"
-    assert "Microsoft Edge" in st["last_message"]
-    assert launched == ["edge"]
+    assert "Bambu Studio" in st["last_message"]
+    assert "gemini-3.5-flash-lite" in st["last_message"]
+    assert launched == ["Bambu Studio"]
     assert svc.pending_confirmations == {}
 
 
@@ -396,7 +452,9 @@ def test_clippy_widget_headless_helpers_and_multi_monitor_dock():
     from desktop_hands.widget import (
         compute_widget_dock_position,
         encode_pcm_wav_bytes,
+        format_brain_label,
         format_widget_status_line,
+        next_brain_preset,
         next_primary_armed_mode,
     )
 
@@ -419,6 +477,17 @@ def test_clippy_widget_headless_helpers_and_multi_monitor_dock():
     assert next_primary_armed_mode("dry_run") == "armed_guarded"
     assert next_primary_armed_mode("confirm_each") == "armed_guarded"
     assert next_primary_armed_mode("armed_guarded") == "dry_run"
+
+    # Brain preset cycling: Local -> Gemini 3.5 CU -> Gemini 3.1 <1s -> Gemini Helium -> Local
+    b1 = next_brain_preset("local_ollama", "gemma4:latest")
+    assert b1["model"] == "gemini-3.5-flash-lite" and b1["allow_cloud"] is True
+    b2 = next_brain_preset(b1["provider"], b1["model"])
+    assert b2["model"] == "gemini-3.1-flash-lite"
+    b3 = next_brain_preset(b2["provider"], b2["model"])
+    assert b3["model"] == "gemini-helium"
+    b4 = next_brain_preset(b3["provider"], b3["model"])
+    assert b4["provider"] == "local_ollama" and b4["allow_cloud"] is False
+    assert format_brain_label("gemini_direct", "gemini-3.5-flash-lite") == "Gemini 3.5 CU"
 
     assert "Armed" in format_widget_status_line({"armed_mode": "armed_guarded", "agent": {"state": "idle"}})
     assert "Opened Microsoft Edge" in format_widget_status_line(

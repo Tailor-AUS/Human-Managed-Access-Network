@@ -132,6 +132,16 @@ GEMINI_MODEL_CATALOG: dict[str, ModelSpec] = {
         cached_input_usd_per_1m=0.03,
         notes="Fastest, lowest-cost Computer Use worker (minimal thinking default, 1M in / 64K out).",
     ),
+    "gemini-3.1-flash-lite": ModelSpec(
+        model_id="gemini-3.1-flash-lite",
+        api_surface="interactions_v1",
+        supports_computer_use=False,
+        supports_live_audio=False,
+        input_usd_per_1m=0.25,
+        output_usd_per_1m=1.50,
+        cached_input_usd_per_1m=0.025,
+        notes="Sub-second (~980 ms priority) multimodal tool-calling desktop brain (custom tools, 1M context).",
+    ),
     "gemini-helium": ModelSpec(
         model_id="gemini-helium",
         api_surface="interactions_v1",
@@ -261,70 +271,222 @@ def compact_step_history(
     return compacted
 
 
-def build_desktop_custom_tools() -> list[dict[str, Any]]:
-    """Custom tools paired with Gemini Computer Use (environment='desktop')."""
-    return [
-        {
-            "type": "computer_use",
-            "environment": "desktop",
-            "enable_prompt_injection_detection": True,
-        },
-        {
-            "type": "function",
-            "name": "request_high_res_crop",
-            "description": (
-                "Request a native 1:1 high-resolution crop around normalized coordinates (x, y) "
-                "on a specific monitor to read small text or dense UI controls accurately."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "monitor_id": {"type": "string"},
-                    "x": {"type": "integer", "minimum": 0, "maximum": 999},
-                    "y": {"type": "integer", "minimum": 0, "maximum": 999},
-                    "width_px": {"type": "integer", "minimum": 128, "maximum": 1920},
-                    "height_px": {"type": "integer", "minimum": 128, "maximum": 1440},
-                },
-                "required": ["monitor_id", "x", "y"],
-            },
-        },
-        {
-            "type": "function",
-            "name": "annotate_screen",
-            "description": (
-                "Draw a click-through visual highlight box or pointer callout on the user's screen "
-                "without clicking."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "monitor_id": {"type": "string"},
-                    "label": {"type": "string"},
-                    "box_norm": {
-                        "type": "array",
-                        "description": "Bounding box [x1, y1, x2, y2] in 0..999 where x is horizontal (left..right) and y is vertical (top..bottom).",
-                        "items": {"type": "integer"},
-                        "minItems": 4,
-                        "maxItems": 4,
+def build_desktop_custom_tools(*, include_computer_use: bool = True) -> list[dict[str, Any]]:
+    """Desktop tools paired with Gemini Interactions API (native Computer Use or custom tools)."""
+    tools: list[dict[str, Any]] = []
+    if include_computer_use:
+        tools.append(
+            {
+                "type": "computer_use",
+                "environment": "desktop",
+                "enable_prompt_injection_detection": True,
+            }
+        )
+    else:
+        tools.extend(
+            [
+                {
+                    "type": "function",
+                    "name": "click",
+                    "description": "Click at normalized coordinates (x, y) in 0..999 on the active monitor.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "monitor_id": {"type": "string"},
+                            "x": {"type": "integer", "minimum": 0, "maximum": 999},
+                            "y": {"type": "integer", "minimum": 0, "maximum": 999},
+                            "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                            "intent": {"type": "string"},
+                        },
+                        "required": ["x", "y", "intent"],
                     },
                 },
-                "required": ["monitor_id", "label"],
+                {
+                    "type": "function",
+                    "name": "double_click",
+                    "description": "Double-click at normalized coordinates (x, y) in 0..999.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "monitor_id": {"type": "string"},
+                            "x": {"type": "integer", "minimum": 0, "maximum": 999},
+                            "y": {"type": "integer", "minimum": 0, "maximum": 999},
+                            "intent": {"type": "string"},
+                        },
+                        "required": ["x", "y", "intent"],
+                    },
+                },
+                {
+                    "type": "function",
+                    "name": "type_text",
+                    "description": "Type literal text into the focused input (or click x,y first if provided).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "text": {"type": "string"},
+                            "press_enter": {"type": "boolean"},
+                            "x": {"type": "integer", "minimum": 0, "maximum": 999},
+                            "y": {"type": "integer", "minimum": 0, "maximum": 999},
+                            "intent": {"type": "string"},
+                        },
+                        "required": ["text", "intent"],
+                    },
+                },
+                {
+                    "type": "function",
+                    "name": "press_key",
+                    "description": "Press a single keyboard key (e.g. win, enter, esc, tab, backspace, up, down).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "key": {"type": "string"},
+                            "intent": {"type": "string"},
+                        },
+                        "required": ["key", "intent"],
+                    },
+                },
+                {
+                    "type": "function",
+                    "name": "hotkey",
+                    "description": "Press a key combination like ['ctrl', 'l'] or ['alt', 'tab'].",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "keys": {"type": "array", "items": {"type": "string"}},
+                            "intent": {"type": "string"},
+                        },
+                        "required": ["keys", "intent"],
+                    },
+                },
+                {
+                    "type": "function",
+                    "name": "scroll",
+                    "description": "Scroll up/down/left/right at normalized coordinates (x, y).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "x": {"type": "integer", "minimum": 0, "maximum": 999},
+                            "y": {"type": "integer", "minimum": 0, "maximum": 999},
+                            "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+                            "magnitude_px": {"type": "integer", "minimum": 50, "maximum": 2000},
+                            "intent": {"type": "string"},
+                        },
+                        "required": ["direction", "intent"],
+                    },
+                },
+                {
+                    "type": "function",
+                    "name": "drag_and_drop",
+                    "description": "Drag from (start_x, start_y) to (end_x, end_y) in 0..999 coordinates.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "start_x": {"type": "integer", "minimum": 0, "maximum": 999},
+                            "start_y": {"type": "integer", "minimum": 0, "maximum": 999},
+                            "end_x": {"type": "integer", "minimum": 0, "maximum": 999},
+                            "end_y": {"type": "integer", "minimum": 0, "maximum": 999},
+                            "intent": {"type": "string"},
+                        },
+                        "required": ["start_x", "start_y", "end_x", "end_y", "intent"],
+                    },
+                },
+            ]
+        )
+
+    tools.extend(
+        [
+            {
+                "type": "function",
+                "name": "launch_app",
+                "description": (
+                    "Open or focus a benign installed desktop application on this PC using its exact name "
+                    "from INSTALLED APPS (e.g. 'Microsoft Edge', 'Bambu Studio', 'Blender 5.3', 'Google Chrome'). "
+                    "Prefer this over Start Menu typing whenever the user wants to open an installed desktop app."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "app_name": {
+                            "type": "string",
+                            "description": "Exact app name from INSTALLED APPS (e.g. 'Bambu Studio', 'Microsoft Edge').",
+                        },
+                        "force_new_window": {
+                            "type": "boolean",
+                            "description": "Set true only if user explicitly asked for a new window.",
+                        },
+                        "intent": {"type": "string"},
+                    },
+                    "required": ["app_name", "intent"],
+                },
             },
-        },
-        {
-            "type": "function",
-            "name": "yield_to_user",
-            "description": (
-                "Pause automation and ask the user to take over or confirm a consequential, "
-                "ambiguous, elevated, or security-protected step."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {"reason": {"type": "string"}},
-                "required": ["reason"],
+            {
+                "type": "function",
+                "name": "request_high_res_crop",
+                "description": (
+                    "Request a native 1:1 high-resolution crop around normalized coordinates (x, y) "
+                    "on a specific monitor to read small text or dense UI controls accurately."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "monitor_id": {"type": "string"},
+                        "x": {"type": "integer", "minimum": 0, "maximum": 999},
+                        "y": {"type": "integer", "minimum": 0, "maximum": 999},
+                        "width_px": {"type": "integer", "minimum": 128, "maximum": 1920},
+                        "height_px": {"type": "integer", "minimum": 128, "maximum": 1440},
+                    },
+                    "required": ["monitor_id", "x", "y"],
+                },
             },
-        },
-    ]
+            {
+                "type": "function",
+                "name": "annotate_screen",
+                "description": (
+                    "Draw a click-through visual highlight box or pointer callout on the user's screen "
+                    "without clicking."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "monitor_id": {"type": "string"},
+                        "label": {"type": "string"},
+                        "box_norm": {
+                            "type": "array",
+                            "description": "Bounding box [x1, y1, x2, y2] in 0..999 where x is horizontal (left..right) and y is vertical (top..bottom).",
+                            "items": {"type": "integer"},
+                            "minItems": 4,
+                            "maxItems": 4,
+                        },
+                    },
+                    "required": ["monitor_id", "label"],
+                },
+            },
+            {
+                "type": "function",
+                "name": "yield_to_user",
+                "description": (
+                    "Pause automation and ask the user to take over or confirm a consequential, "
+                    "ambiguous, elevated, or security-protected step."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {"reason": {"type": "string"}},
+                    "required": ["reason"],
+                },
+            },
+            {
+                "type": "function",
+                "name": "done",
+                "description": "Call when the user's goal is visibly complete.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"summary": {"type": "string"}},
+                    "required": ["summary"],
+                },
+            },
+        ]
+    )
+    return tools
 
 
 def build_interactions_step_request(
@@ -998,6 +1160,18 @@ def translate_computer_use_call(
         )
         return AgentProposal(control="action", action=action, message=intent, monitor_id=mon, call_id=call_id, call_name=fn)
 
+    if fn in ("launch_app", "open_app"):
+        app_name = str(args.get("app_name") or args.get("app") or args.get("name") or "").strip()
+        action = DesktopAction(
+            kind=ActionKind.LAUNCH_APP,
+            app_name=app_name,
+            force_new_window=bool(args.get("force_new_window", False)),
+            intent=intent or f"Open {app_name}",
+            monitor_id=mon,
+            model_safety_decision=safety,  # type: ignore[arg-type]
+        )
+        return AgentProposal(control="action", action=action, message=action.intent, monitor_id=mon, call_id=call_id, call_name=fn)
+
     if fn == "wait":
         ms = int(args.get("wait_ms", round(float(args.get("seconds", 0.5)) * 1000)))
         action = DesktopAction(
@@ -1058,8 +1232,8 @@ _VISION_SYSTEM_PROMPT: str = "\n".join(
         "RULES:",
         "- Return ONLY ONE valid JSON object (no prose outside JSON).",
         '- To highlight, point to, or show something WITHOUT clicking: ALWAYS emit {"action":"annotate_screen","monitor_id":"...","label":"...","box_norm":[x1,y1,x2,y2],"x":cx,"y":cy,"intent":"..."} (NEVER emit click!).',
-        "- To open/launch/switch to an app (e.g. Chrome, Outlook, Teams, Claude, Notepad, Settings): check FOREGROUND first. Do NOT return 'done' unless that app IS the FOREGROUND window!",
-        '- If the target app IS listed in VISIBLE WINDOWS, ALWAYS click its exact center=(cx,cy) (NEVER the top-left corner of box!) AND set "monitor_id" to that window\'s exact monitor_id (e.g. "DISPLAY2").',
+        "- To open/launch/switch to an app (e.g. Chrome, Edge, Bambu Studio, Blender, Outlook, Notepad): check FOREGROUND and INSTALLED APPS first. If it matches a benign app in INSTALLED APPS, emit {\"action\":\"launch_app\",\"app_name\":\"<exact name from INSTALLED APPS>\",\"intent\":\"Open ...\"}. Do NOT return 'done' unless that app IS visibly open/foreground!",
+        '- If the target app IS listed in VISIBLE WINDOWS, ALWAYS click its exact center=(cx,cy) (NEVER the top-left corner of box!) AND set "monitor_id" to that window\'s exact monitor_id (e.g. "DISPLAY2") — or call launch_app.',
         "- If the target app is NOT listed in VISIBLE WINDOWS (ignore chat/document mentions of the app name):",
         '    * When start_menu_open=False: emit {"action":"press_key","key":"win","intent":"Open Start menu"} (NEVER type into an unrelated app!).',
         "    * Only when start_menu_open=True: emit type_text with the app name and press_enter=true to search and launch it in one step.",
@@ -1075,6 +1249,7 @@ _VISION_SYSTEM_PROMPT: str = "\n".join(
         '  {"action":"type_text","text":"...","press_enter":false,"intent":"..."}',
         '  {"action":"press_key|key_down|key_up","key":"win|enter|esc|tab|...","intent":"..."}',
         '  {"action":"hotkey","keys":["ctrl","l"],"intent":"..."}',
+        '  {"action":"launch_app","app_name":"<exact name from INSTALLED APPS>","intent":"Open ..."}',
         '  {"action":"request_high_res_crop","x":0..999,"y":0..999,"intent":"..."}',
         '  {"action":"annotate_screen","monitor_id":"DISPLAY1|DISPLAY2","label":"...","box_norm":[x1,y1,x2,y2],"x":0..999,"y":0..999,"intent":"..."}',
         '  {"action":"switch_monitor","monitor_id":"DISPLAY1|DISPLAY2","intent":"..."}',
@@ -1203,6 +1378,7 @@ def _build_json_vision_user_prompt(
     visible_windows: list[dict[str, Any]],
     ocr_words: list[dict[str, Any]],
     history_lines: list[str],
+    installed_apps: list[str] | None = None,
     crop_norm_box: tuple[int, int, int, int] | None = None,
 ) -> str:
     """Dynamic per-step state prompt paired with static _VISION_SYSTEM_PROMPT for KV prompt caching."""
@@ -1271,6 +1447,7 @@ def _build_json_vision_user_prompt(
             f"CURSOR (0..999 on {monitor_id}): ({cursor_norm[0]}, {cursor_norm[1]})",
             f"FOREGROUND: {foreground_desc}",
             "VISIBLE WINDOWS:\n" + ("\n".join(win_lines) if win_lines else "  (none)"),
+            "INSTALLED APPS (valid for launch_app):\n  " + (", ".join(installed_apps[:50]) if installed_apps else "(none)"),
             "OCR TEXT LOCATIONS (text@(x_norm,y_norm), excluding Antigravity chat):\n  " + (", ".join(ocr_hints) if ocr_hints else "(none)"),
             "RECENT STEPS:\n" + ("\n".join(history_lines[-6:]) if history_lines else "  (first step)"),
         ]
@@ -1288,6 +1465,7 @@ def _build_json_vision_prompt(
     visible_windows: list[dict[str, Any]],
     ocr_words: list[dict[str, Any]],
     history_lines: list[str],
+    installed_apps: list[str] | None = None,
     crop_norm_box: tuple[int, int, int, int] | None = None,
 ) -> str:
     """Combined system+user vision prompt kept for backwards compatibility."""
@@ -1352,6 +1530,7 @@ class VisionActionBackendClient:
         visible_windows: list[dict[str, Any]] | None = None,
         ocr_words: list[dict[str, Any]] | None = None,
         history_lines: list[str] | None = None,
+        installed_apps: list[str] | None = None,
         previous_interaction_id: str | None = None,
         pending_function_results: list[dict[str, Any]] | None = None,
         crop_norm_box: tuple[int, int, int, int] | None = None,
@@ -1377,6 +1556,7 @@ class VisionActionBackendClient:
                 visible_windows=visible_windows or [],
                 ocr_words=ocr_words or [],
                 history_lines=history_lines or [],
+                installed_apps=installed_apps or [],
                 previous_interaction_id=previous_interaction_id,
                 pending_function_results=pending_function_results or [],
                 crop_norm_box=crop_norm_box,
@@ -1395,6 +1575,7 @@ class VisionActionBackendClient:
                 visible_windows=visible_windows or [],
                 ocr_words=ocr_words or [],
                 history_lines=history_lines or [],
+                installed_apps=installed_apps or [],
                 crop_norm_box=crop_norm_box,
                 timeout_s=timeout_s,
             )
@@ -1420,6 +1601,7 @@ class VisionActionBackendClient:
             visible_windows=visible_windows or [],
             ocr_words=ocr_words or [],
             history_lines=history_lines or [],
+            installed_apps=installed_apps or [],
             crop_norm_box=crop_norm_box,
             timeout_s=timeout_s,
         )
@@ -1438,6 +1620,7 @@ class VisionActionBackendClient:
         visible_windows: list[dict[str, Any]],
         ocr_words: list[dict[str, Any]],
         history_lines: list[str],
+        installed_apps: list[str],
         previous_interaction_id: str | None,
         pending_function_results: list[dict[str, Any]],
         crop_norm_box: tuple[int, int, int, int] | None,
@@ -1446,7 +1629,15 @@ class VisionActionBackendClient:
     ) -> AgentStepPlan:
         t0 = time.perf_counter_ns()
         model = routing.precision_action_model if use_precision_tier else routing.fast_action_model
-        thinking = routing.precision_thinking_level if use_precision_tier else routing.fast_thinking_level
+        # Guard model-supported thinking levels: gemini-helium/4-hydrogen/3.8-flash reject or hang on "minimal"
+        raw_thinking = routing.precision_thinking_level if use_precision_tier else routing.fast_thinking_level
+        model_low = (model or "").lower()
+        if raw_thinking == "minimal" and not any(tok in model_low for tok in ("flash-lite", "3.5-flash-lite", "3.1-flash-lite")):
+            thinking = "low"
+        else:
+            thinking = raw_thinking
+        spec = GEMINI_MODEL_CATALOG.get(model)
+        use_native_cu = bool(spec.supports_computer_use) if spec is not None else ("3.1-flash-lite" not in model_low)
         resolution = routing.high_res_crop_resolution if crop_norm_box else routing.default_media_resolution
         try:
             client, cred_err = self._get_genai_client(routing)
@@ -1458,13 +1649,17 @@ class VisionActionBackendClient:
                 )
 
             b64 = base64.b64encode(image_bytes).decode("ascii")
-            win_str = "; ".join(f"{w['process_name']}:{w['title'][:36]}" for w in visible_windows[:8])
+            win_str = "; ".join(
+                f"{w['process_name']}({w.get('monitor_id','')}):{w['title'][:40]}"
+                for w in visible_windows[:12]
+            )
+            apps_str = ", ".join(installed_apps[:55]) if installed_apps else "(none)"
             crop_note = (
                 f"Viewing 1:1 zoomed crop covering monitor box {list(crop_norm_box)}; return coordinates in 0..999 of this crop image."
                 if crop_norm_box
                 else ""
             )
-            tools = build_desktop_custom_tools() + [
+            tools = build_desktop_custom_tools(include_computer_use=use_native_cu) + [
                 {
                     "type": "function",
                     "name": "switch_monitor",
@@ -1478,71 +1673,33 @@ class VisionActionBackendClient:
             ]
 
             system_instruction = (
-                "You are Visor Desktop controlling a native Windows desktop safely. "
+                "You are .HMAN Desktop Hands — the member's intelligent native Windows desktop assistant. "
+                "Reason visually from the live screenshot, OPEN WINDOWS, and INSTALLED APPS. "
+                "When the user asks to open/launch an app (even by informal name like 'bambu lab' for 'Bambu Studio' "
+                "or 'my 3D slicer'), match it intelligently against INSTALLED APPS and call launch_app(app_name=...). "
+                "For multi-step UI tasks, click/type/scroll/hotkey using normalized 0..999 coordinates. "
                 "Never bypass UAC, Bitdefender, Windows Security, or password managers; call yield_to_user instead. "
-                "Always verify focus before typing and re-observe before submitting consequential actions."
+                "Always verify focus before typing, re-observe before submitting consequential actions, and call done() once visibly achieved."
+            )
+            # Stateless store=False keeps desktop frames off Google retention AND unlocks ~4x faster priority latency
+            prompt_text = (
+                f"Goal: {goal}\n"
+                f"Active monitor: {monitor_id} (all: {monitors_summary}) | Cursor: ({cursor_norm[0]},{cursor_norm[1]})\n"
+                + (f"{crop_note}\n" if crop_note else "")
+                + f"Foreground: {foreground_desc}\n"
+                + f"Open windows: {win_str or 'none'}\n"
+                + f"INSTALLED APPS (exact names for launch_app): {apps_str}\n"
+                + ("Recent steps:\n" + "\n".join(history_lines[-6:]) + "\n" if history_lines else "")
+                + "Execute the single best next desktop action using a tool call, or call done() if the goal is already visibly achieved."
             )
             kwargs: dict[str, Any] = {
                 "model": model,
                 "tools": tools,
                 "system_instruction": system_instruction,
                 "generation_config": {"thinking_level": thinking},
+                "store": False,
                 "timeout": timeout_s,
-            }
-
-            valid_pending = [item for item in pending_function_results if str(item.get("call_id") or "").strip()]
-            if previous_interaction_id and valid_pending:
-                # Follow-up Computer Use turn: MUST send function_result steps matching prior call_id(s)
-                func_steps: list[dict[str, Any]] = []
-                last_idx = len(valid_pending) - 1
-                for idx, item in enumerate(valid_pending):
-                    meta: dict[str, Any] = {
-                        "status": str(item.get("status") or "executed"),
-                        "monitor_id": monitor_id,
-                        "cursor_norm": [cursor_norm[0], cursor_norm[1]],
-                        "foreground": foreground_desc,
-                    }
-                    if item.get("detail"):
-                        meta["detail"] = str(item["detail"])[:240]
-                    if crop_note:
-                        meta["crop_note"] = crop_note
-                    if item.get("safety_acknowledged"):
-                        meta["safety_acknowledgement"] = True
-                    result_blocks: list[dict[str, Any]] = [
-                        {"type": "text", "text": json.dumps(meta)}
-                    ]
-                    if idx == last_idx:
-                        result_blocks.append(
-                            {
-                                "type": "image",
-                                "mime_type": mime_type,
-                                "data": b64,
-                                "resolution": resolution,
-                            }
-                        )
-                    step_payload: dict[str, Any] = {
-                        "type": "function_result",
-                        "name": str(item.get("name") or "click"),
-                        "call_id": str(item.get("call_id") or ""),
-                        "result": result_blocks,
-                    }
-                    if item.get("is_error"):
-                        step_payload["is_error"] = True
-                    func_steps.append(step_payload)
-                kwargs["previous_interaction_id"] = previous_interaction_id
-                kwargs["input"] = func_steps
-            else:
-                prompt_text = (
-                    f"Goal: {goal}\n"
-                    f"Active monitor: {monitor_id} (all: {monitors_summary}) | Cursor: ({cursor_norm[0]},{cursor_norm[1]})\n"
-                    + (f"{crop_note}\n" if crop_note else "")
-                    + f"Foreground: {foreground_desc}\n"
-                    + f"Open windows: {win_str or 'none'}\n"
-                    + ("Recent steps:\n" + "\n".join(history_lines[-5:]) + "\n" if history_lines else "")
-                    + "Execute the next discrete desktop step. Verify focus before typing, re-observe before submitting, "
-                    "yield on security/elevated/send/delete/payment surfaces, and reply with text only when the goal is complete."
-                )
-                kwargs["input"] = [
+                "input": [
                     {"type": "text", "text": prompt_text},
                     {
                         "type": "image",
@@ -1550,7 +1707,10 @@ class VisionActionBackendClient:
                         "data": b64,
                         "resolution": resolution,
                     },
-                ]
+                ],
+            }
+            if routing.priority_tier:
+                kwargs["service_tier"] = "priority"
 
             interaction = client.interactions.create(**kwargs)
             infer_ms = round((time.perf_counter_ns() - t0) / 1e6, 2)
@@ -1634,6 +1794,7 @@ class VisionActionBackendClient:
         visible_windows: list[dict[str, Any]],
         ocr_words: list[dict[str, Any]],
         history_lines: list[str],
+        installed_apps: list[str] | None = None,
         crop_norm_box: tuple[int, int, int, int] | None = None,
         timeout_s: float = 25.0,
     ) -> AgentStepPlan:
@@ -1653,6 +1814,7 @@ class VisionActionBackendClient:
             visible_windows=visible_windows,
             ocr_words=ocr_words,
             history_lines=history_lines,
+            installed_apps=installed_apps,
             crop_norm_box=crop_norm_box,
         )
         b64 = base64.b64encode(image_bytes).decode("ascii")
@@ -1730,6 +1892,7 @@ class VisionActionBackendClient:
         visible_windows: list[dict[str, Any]],
         ocr_words: list[dict[str, Any]],
         history_lines: list[str],
+        installed_apps: list[str] | None = None,
         crop_norm_box: tuple[int, int, int, int] | None = None,
         timeout_s: float = 25.0,
     ) -> AgentStepPlan:
@@ -1751,6 +1914,7 @@ class VisionActionBackendClient:
             visible_windows=visible_windows,
             ocr_words=ocr_words,
             history_lines=history_lines,
+            installed_apps=installed_apps,
             crop_norm_box=crop_norm_box,
         )
         b64 = base64.b64encode(image_bytes).decode("ascii")

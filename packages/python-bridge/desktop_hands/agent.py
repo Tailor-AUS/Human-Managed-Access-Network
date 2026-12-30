@@ -29,10 +29,9 @@ from desktop_hands.config import BackendProvider
 from desktop_hands.continuity import TaskStatus
 from desktop_hands.coordinates import MonitorInfo, Rect, monitor_px_to_normalized, normalized_to_monitor_px
 from desktop_hands.executor import (
-    SAFE_LAUNCH_APPS,
     _resolve_monitor_safe,
-    parse_direct_app_launch_goal,
-    resolve_safe_app_executable,
+    list_safe_installed_app_names,
+    resolve_safe_app_spec,
 )
 from desktop_hands.observation import (
     encode_frame_cv2,
@@ -550,126 +549,6 @@ class DesktopAgentRunner:
         reobserve_retries = 0
 
         try:
-            # 0. FAST DETERMINISTIC ALLOWLISTED APP LAUNCH (e.g. "open edge", "Open, edge, open edge.")
-            # Runs straight through SafetyPolicyEngine + armed_mode (dry_run previews, confirm_each
-            # asks once, armed_guarded launches in < 50 ms with zero Vision round-trips!).
-            direct_app = parse_direct_app_launch_goal(goal)
-            if direct_app is not None:
-                app_key, force_new = direct_app
-                spec = SAFE_LAUNCH_APPS.get(app_key)
-                if spec is not None and resolve_safe_app_executable(app_key) is not None:
-                    step_t0 = time.perf_counter_ns()
-                    topo = self._worker._refresh_topology()
-                    mon = _resolve_monitor_safe(topo, mon_id)
-                    mon_id = mon.monitor_id
-                    display_name = str(spec["display"])
-                    proc_names = {p.lower() for p in spec["process_names"]}
-                    fg_now, fg_ms = self._worker._inspect_foreground_bounded()
-                    if not force_new and (fg_now.process_name or "").lower() in proc_names:
-                        self._finish_state(
-                            task_id,
-                            "completed",
-                            TaskStatus.COMPLETED,
-                            f"{display_name} is already open in front.",
-                        )
-                        return
-                    # If we resumed right after an approved launch_app step, check if the window is already up
-                    if any(
-                        "-> executed" in h.lower() and display_name.lower() in h.lower()
-                        for h in self._history_lines
-                    ):
-                        vis_now = list_visible_windows(topo, limit=18)
-                        if any((w.get("process_name") or "").lower() in proc_names for w in vis_now):
-                            self._finish_state(
-                                task_id,
-                                "completed",
-                                TaskStatus.COMPLETED,
-                                f"Opened {display_name}.",
-                            )
-                            return
-
-                    launch_action = DesktopAction(
-                        kind=ActionKind.LAUNCH_APP,
-                        app_name=app_key,
-                        force_new_window=force_new,
-                        intent=f"Open {display_name}",
-                        monitor_id=mon_id,
-                    )
-                    self._set_phase("acting", f"Opening {display_name}…")
-                    with self._lock:
-                        self._last_planned_action = action_summary(launch_action)
-                    act_res = self._worker.act(
-                        {"action": launch_action.model_dump()},
-                        abort_event=run_abort,
-                        record_step_in_store=False,
-                    )
-                    total_ms = round((time.perf_counter_ns() - step_t0) / 1e6, 2)
-                    exec_ms = float((act_res.get("latency_ms") or {}).get("exec_ms", 0.0))
-                    step_lat = {
-                        "op": "e2e_launch_app",
-                        "capture_ms": 0.0,
-                        "encode_ms": 0.0,
-                        "ocr_ms": 0.0,
-                        "infer_ms": 0.0,
-                        "foreground_ms": round(fg_ms, 2),
-                        "exec_ms": exec_ms,
-                        "total_ms": total_ms,
-                        "ts": round(time.time(), 2),
-                    }
-                    self._worker._push_latency(step_lat)
-                    status = str(act_res.get("status") or "")
-                    self._record_step_telemetry(
-                        task_id,
-                        intent=launch_action.intent,
-                        action_json=action_summary(launch_action),
-                        verdict=str(act_res.get("verdict") or "allow"),
-                        outcome=status,
-                        latency={"exec_ms": exec_ms, "total_ms": total_ms},
-                    )
-                    with self._lock:
-                        self._last_step_latency = step_lat
-                    if status == "dry_run":
-                        self._finish_state(
-                            task_id,
-                            "dry_run_preview",
-                            TaskStatus.PAUSED,
-                            f"Dry Run preview: Open {display_name} — switch to Armed to launch live.",
-                        )
-                        return
-                    if status == "awaiting_confirmation":
-                        msg = str(act_res.get("reason") or f"Approve opening {display_name}.")
-                        with self._lock:
-                            self._state = "awaiting_confirmation"
-                            self._phase = "awaiting_confirmation"
-                            self._last_message = msg
-                        self._set_phase("awaiting_confirmation", msg)
-                        return
-                    if status == "executed":
-                        self._history_lines.append(f"launch_app {app_key} -> executed")
-                        # Poll briefly until the app window appears in front (interruptible)
-                        wait_deadline = time.monotonic() + 2.2
-                        while time.monotonic() < wait_deadline and self._is_current_run(run_id, run_abort):
-                            fg_chk, _ = inspect_foreground_window()
-                            if (fg_chk.process_name or "").lower() in proc_names:
-                                break
-                            if not self._sleep_interruptible(0.1, run_abort):
-                                return
-                        self._finish_state(
-                            task_id,
-                            "completed",
-                            TaskStatus.COMPLETED,
-                            f"Opened {display_name}.",
-                        )
-                        return
-                    if status == "block_and_yield":
-                        self._finish_state(
-                            task_id,
-                            "paused",
-                            TaskStatus.PAUSED,
-                            str(act_res.get("reason") or "Blocked by Windows security boundary."),
-                        )
-                        return
-
             # Verify backend readiness (auto-recovering if local Ollama came online after boot)
             readiness = check_backend_readiness(self._worker.config.models)
             if not readiness.get("ready") and hasattr(self._worker, "_maybe_autorecover_backend"):
@@ -687,6 +566,7 @@ class DesktopAgentRunner:
             steps_in_run = 0
             last_action_sig: tuple[Any, ...] | None = None
             repeat_noop_count = 0
+            start_search_launches = 0
             while steps_in_run < self._max_steps and self._is_current_run(run_id, run_abort):
                 steps_in_run += 1
                 step_t0 = time.perf_counter_ns()
@@ -814,6 +694,7 @@ class DesktopAgentRunner:
                     pending_results = list(self._pending_call_results)
                     self._pending_call_results = []
 
+                installed_apps = list_safe_installed_app_names(limit=60)
                 plan: AgentStepPlan = self._backend.plan_next_step(
                     routing=self._worker.config.models,
                     goal=goal,
@@ -826,6 +707,7 @@ class DesktopAgentRunner:
                     visible_windows=visible_wins,
                     ocr_words=ocr_words,
                     history_lines=list(self._history_lines),
+                    installed_apps=installed_apps,
                     previous_interaction_id=prev_int_id,
                     pending_function_results=pending_results,
                     crop_norm_box=crop_norm_box,
@@ -974,15 +856,28 @@ class DesktopAgentRunner:
                         break
 
                     # Deterministic safety guard: on simple app-launch goals ('open chrome'), never allow
-                    # a small model to blindly type the app name into an unrelated focused app before Start is open.
+                    # a small model to blindly type or hit Enter into an unrelated focused app before Start is open.
                     if (
                         proposal.control == "action"
                         and proposal.action is not None
-                        and proposal.action.kind == ActionKind.TYPE_TEXT
-                        and proposal.action.x_norm is None
                         and not start_menu_open
                         and _is_app_launch_goal(goal)
+                        and (
+                            (proposal.action.kind == ActionKind.TYPE_TEXT and proposal.action.x_norm is None)
+                            or (
+                                proposal.action.kind == ActionKind.KEY_PRESS
+                                and (proposal.action.key or "").lower() in ("enter", "return")
+                            )
+                        )
                     ):
+                        if start_search_launches >= 1:
+                            self._finish_state(
+                                task_id,
+                                "paused",
+                                TaskStatus.PAUSED,
+                                f"Could not find an installed app for '{goal}'.",
+                            )
+                            return
                         proposal = AgentProposal(
                             control="action",
                             action=DesktopAction(
@@ -996,6 +891,25 @@ class DesktopAgentRunner:
                             call_id=proposal.call_id,
                             call_name=proposal.call_name,
                         )
+
+                    # Prevent infinite Start-Menu search loops when an unknown app isn't installed
+                    if (
+                        proposal.control == "action"
+                        and proposal.action is not None
+                        and _is_app_launch_goal(goal)
+                        and start_search_launches >= 1
+                        and (
+                            (proposal.action.kind == ActionKind.KEY_PRESS and (proposal.action.key or "").lower() in ("win", "lwin", "rwin"))
+                            or (proposal.action.kind == ActionKind.TYPE_TEXT and start_menu_open)
+                        )
+                    ):
+                        self._finish_state(
+                            task_id,
+                            "paused",
+                            TaskStatus.PAUSED,
+                            f"Could not find an installed app for '{goal}'.",
+                        )
+                        return
 
                     # Deterministic safety guard: if user explicitly asked to highlight/show WITHOUT clicking,
                     # convert any spatial click proposal into a pure visual annotation (zero OS input!).
@@ -1280,6 +1194,10 @@ class DesktopAgentRunner:
                         self._pending_call_results = call_results_this_turn
 
                 settle_s = 0.22
+                launched_app_action = next(
+                    (p.action for p in proposals if p.action is not None and p.action.kind == ActionKind.LAUNCH_APP),
+                    None,
+                )
                 launched_from_start = any(
                     p.action is not None
                     and p.action.kind == ActionKind.TYPE_TEXT
@@ -1287,7 +1205,28 @@ class DesktopAgentRunner:
                     and (p.action.press_enter or _is_app_launch_goal(goal))
                     for p in proposals
                 )
-                if launched_from_start:
+                if launched_app_action is not None:
+                    spec = resolve_safe_app_spec(launched_app_action.app_name or "")
+                    disp = str(spec["display"]) if spec else (launched_app_action.app_name or "app")
+                    proc_names = {p.lower() for p in spec.get("process_names", ())} if spec else set()
+                    deadline = time.monotonic() + 2.4
+                    while time.monotonic() < deadline and self._is_current_run(run_id, run_abort):
+                        fg_post, _ = inspect_foreground_window()
+                        if proc_names and (fg_post.process_name or "").lower() in proc_names:
+                            break
+                        if not self._sleep_interruptible(0.1, run_abort):
+                            return
+                    # If the user's goal was purely opening/switching to that app, finish cleanly now!
+                    if _is_app_launch_goal(goal):
+                        self._finish_state(
+                            task_id,
+                            "completed",
+                            TaskStatus.COMPLETED,
+                            f"Opened {disp} ({plan.model_used}, {plan.infer_ms:.0f} ms).",
+                        )
+                        return
+                elif launched_from_start:
+                    start_search_launches += 1
                     # Wait interruptibly for the launched app window to replace SearchHost.exe
                     deadline = time.monotonic() + 1.4
                     while time.monotonic() < deadline and self._is_current_run(run_id, run_abort):

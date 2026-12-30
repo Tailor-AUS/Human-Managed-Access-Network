@@ -16,33 +16,40 @@ def resolve_hman_data_dir() -> Path:
     return Path(raw).expanduser().resolve() if raw else (Path.home() / ".hman")
 
 
-def load_visor_dotenv(workspace_root: Path | None = None) -> list[str]:
+def load_visor_dotenv(
+    workspace_root: Path | None = None,
+    *,
+    include_host_fallback: bool = False,
+) -> list[str]:
     """Load non-empty KEY=VALUE entries from local gitignored .env without overwriting env vars.
 
     Never returns or logs secret values — returns only the loaded variable names.
-    When `workspace_root` is provided (e.g. tmp_path in tests), only that directory's `.env`
-    is inspected so unit tests remain hermetically isolated from host credentials.
+    When `workspace_root` is provided with `include_host_fallback=False` (e.g. tmp_path in tests),
+    only that directory's `.env` is inspected so unit tests stay hermetically isolated.
     """
     base = Path(workspace_root) if workspace_root is not None else (resolve_hman_data_dir() / "desktop_hands")
-    env_path = base / ".env"
+    candidates = [base / ".env"]
+    if include_host_fallback:
+        candidates.append(Path(r"D:\visor-win\.env"))
     loaded: list[str] = []
-    try:
-        if not env_path.is_file():
-            return loaded
-        for raw_line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
+    for env_path in candidates:
+        try:
+            if not env_path.is_file():
                 continue
-            key, val = line.split("=", 1)
-            key = key.strip()
-            val = val.strip().strip('"').strip("'")
-            if not key or not val:
-                continue
-            if not os.environ.get(key):
-                os.environ[key] = val
-                loaded.append(key)
-    except Exception:
-        pass
+            for raw_line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip().strip('"').strip("'")
+                if not key or not val:
+                    continue
+                if not os.environ.get(key):
+                    os.environ[key] = val
+                    loaded.append(key)
+        except Exception:
+            pass
     return loaded
 
 
@@ -83,8 +90,8 @@ class ModelRoutingConfig(BaseModel):
     vertex_project_env: str = "GOOGLE_CLOUD_PROJECT"
     api_key_env: str = "GEMINI_API_KEY"
     custom_base_url: str | None = "http://127.0.0.1:11434"
-    priority_tier: bool = False
-    default_media_resolution: Literal["low", "medium", "high", "ultra_high"] = "medium"
+    priority_tier: bool = True
+    default_media_resolution: Literal["low", "medium", "high", "ultra_high"] = "low"
     high_res_crop_resolution: Literal["high", "ultra_high"] = "ultra_high"
     sliding_frame_window: int = Field(default=3, ge=1, le=8)
     live_idle_disconnect_seconds: int = Field(default=90, ge=15, le=110)
