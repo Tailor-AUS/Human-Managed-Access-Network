@@ -1,0 +1,681 @@
+"""Safety-gated Win32 SendInput executor with PMv2 multi-monitor math & physical conflict checks.
+
+NEVER executes OS input unless:
+1. Caller explicitly sets `armed_mode != 'dry_run'` (controlled only by the human UI, never model).
+2. Deterministic `SafetyPolicyEngine` returns `ALLOW`.
+3. No physical mouse conflict or emergency stop occurred.
+
+All `mouse_down` and `key_down` holds are tracked in `HeldInputLedger` and
+unwound in LIFO order on stop, interruption, focus loss, or error.
+"""
+
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass
+import math
+import threading
+import time
+
+from desktop_hands.actions import (
+    ActionKind,
+    DesktopAction,
+    HeldInputLedger,
+    MouseButton,
+    ReleaseEvent,
+)
+from desktop_hands.coordinates import (
+    DesktopTopology,
+    normalized_to_monitor_px,
+    physical_px_to_virtual_desk_abs,
+    query_cursor_physical_pos,
+)
+
+
+INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
+
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_MIDDLEDOWN = 0x0020
+MOUSEEVENTF_MIDDLEUP = 0x0040
+MOUSEEVENTF_XDOWN = 0x0080
+MOUSEEVENTF_XUP = 0x0100
+MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_HWHEEL = 0x01000
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+MOUSEEVENTF_ABSOLUTE = 0x8000
+
+XBUTTON1 = 0x0001
+XBUTTON2 = 0x0002
+WHEEL_DELTA = 120
+
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+KEYEVENTF_SCANCODE = 0x0008
+
+VISOR_EXTRA_INFO = 0x56495352  # "VISR" tag on synthetic events
+
+
+VK_MAP: dict[str, tuple[int, bool]] = {
+    "backspace": (0x08, False),
+    "tab": (0x09, False),
+    "enter": (0x0D, False),
+    "return": (0x0D, False),
+    "shift": (0x10, False),
+    "lshift": (0xA0, False),
+    "rshift": (0xA1, True),
+    "ctrl": (0x11, False),
+    "control": (0x11, False),
+    "lctrl": (0xA2, False),
+    "rctrl": (0xA3, True),
+    "alt": (0x12, False),
+    "lalt": (0xA4, False),
+    "ralt": (0xA5, True),
+    "pause": (0x13, False),
+    "capslock": (0x14, False),
+    "esc": (0x1B, False),
+    "escape": (0x1B, False),
+    "space": (0x20, False),
+    "pageup": (0x21, True),
+    "pagedown": (0x22, True),
+    "end": (0x23, True),
+    "home": (0x24, True),
+    "left": (0x25, True),
+    "up": (0x26, True),
+    "right": (0x27, True),
+    "down": (0x28, True),
+    "printscreen": (0x2C, True),
+    "insert": (0x2D, True),
+    "delete": (0x2E, True),
+    "del": (0x2E, True),
+    "win": (0x5B, True),
+    "lwin": (0x5B, True),
+    "rwin": (0x5C, True),
+    "f1": (0x70, False),
+    "f2": (0x71, False),
+    "f3": (0x72, False),
+    "f4": (0x73, False),
+    "f5": (0x74, False),
+    "f6": (0x75, False),
+    "f7": (0x76, False),
+    "f8": (0x77, False),
+    "f9": (0x78, False),
+    "f10": (0x79, False),
+    "f11": (0x7A, False),
+    "f12": (0x7B, False),
+    "numlock": (0x90, True),
+    "scrolllock": (0x91, False),
+    "apps": (0x5D, True),
+    "menu": (0x5D, True),
+    "contextmenu": (0x5D, True),
+    "browser_back": (0xA6, True),
+    "browser_forward": (0xA7, True),
+    "browser_refresh": (0xA8, True),
+    "volume_mute": (0xAD, True),
+    "volume_down": (0xAE, True),
+    "volume_up": (0xAF, True),
+    "media_next": (0xB0, True),
+    "media_prev": (0xB1, True),
+    "media_play_pause": (0xB3, True),
+    "numpad0": (0x60, False),
+    "numpad1": (0x61, False),
+    "numpad2": (0x62, False),
+    "numpad3": (0x63, False),
+    "numpad4": (0x64, False),
+    "numpad5": (0x65, False),
+    "numpad6": (0x66, False),
+    "numpad7": (0x67, False),
+    "numpad8": (0x68, False),
+    "numpad9": (0x69, False),
+    "multiply": (0x6A, False),
+    "add": (0x6B, False),
+    "subtract": (0x6D, False),
+    "decimal": (0x6E, False),
+    "divide": (0x6F, True),
+    ";": (0xBA, False),
+    "semicolon": (0xBA, False),
+    "=": (0xBB, False),
+    "equal": (0xBB, False),
+    "plus": (0xBB, False),
+    ",": (0xBC, False),
+    "comma": (0xBC, False),
+    "-": (0xBD, False),
+    "minus": (0xBD, False),
+    ".": (0xBE, False),
+    "period": (0xBE, False),
+    "/": (0xBF, False),
+    "slash": (0xBF, False),
+    "`": (0xC0, False),
+    "grave": (0xC0, False),
+    "backtick": (0xC0, False),
+    "[": (0xDB, False),
+    "lbracket": (0xDB, False),
+    "\\": (0xDC, False),
+    "backslash": (0xDC, False),
+    "]": (0xDD, False),
+    "rbracket": (0xDD, False),
+    "'": (0xDE, False),
+    "quote": (0xDE, False),
+}
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_void_p),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_void_p),
+    ]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [
+        ("mi", _MOUSEINPUT),
+        ("ki", _KEYBDINPUT),
+        ("hi", _HARDWAREINPUT),
+    ]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [
+        ("type", wintypes.DWORD),
+        ("u", _INPUT_UNION),
+    ]
+
+
+@dataclass(frozen=True)
+class ExecutionResult:
+    executed: bool
+    interrupted: bool
+    elapsed_ms: float
+    detail: str
+    target_px: tuple[int, int] | None = None
+    released_holds: tuple[str, ...] = ()
+
+
+def resolve_vk(key_name: str) -> tuple[int, bool]:
+    """Resolve a human-readable key name into (virtual_key, is_extended)."""
+    raw = key_name.strip()
+    norm = raw.lower().replace("-", "_").replace(" ", "_")
+    if raw.lower() in VK_MAP:
+        return VK_MAP[raw.lower()]
+    if norm in VK_MAP:
+        return VK_MAP[norm]
+    # Common aliases emitted by Gemini Computer Use
+    aliases = {
+        "arrowup": "up",
+        "arrowdown": "down",
+        "arrowleft": "left",
+        "arrowright": "right",
+        "page_up": "pageup",
+        "page_down": "pagedown",
+        "super": "win",
+        "meta": "win",
+        "cmd": "win",
+        "command": "win",
+        "control_l": "lctrl",
+        "control_r": "rctrl",
+        "shift_l": "lshift",
+        "shift_r": "rshift",
+        "alt_l": "lalt",
+        "alt_r": "ralt",
+    }
+    if norm in aliases:
+        return VK_MAP[aliases[norm]]
+    if len(raw) == 1:
+        ch = raw.upper()
+        if "A" <= ch <= "Z" or "0" <= ch <= "9":
+            return ord(ch), False
+        # Fallback to Win32 VkKeyScanW for single printable characters (typed for 64-bit safety)
+        try:
+            u32 = ctypes.windll.user32
+            u32.VkKeyScanW.argtypes = [wintypes.WCHAR]
+            u32.VkKeyScanW.restype = ctypes.c_short
+            vk_scan = int(u32.VkKeyScanW(raw))
+            if vk_scan != -1 and (vk_scan & 0xFF) != 0xFF:
+                return int(vk_scan & 0xFF), False
+        except Exception:
+            pass
+    raise ValueError(f"Unsupported key name: {key_name!r}")
+
+
+def _resolve_monitor_safe(topology: DesktopTopology, monitor_id: str | None):
+    if not monitor_id:
+        return topology.primary_monitor()
+    raw = monitor_id.strip()
+    if raw.lower() in ("primary", "main", "default"):
+        return topology.primary_monitor()
+    try:
+        return topology.get_monitor(raw)
+    except KeyError:
+        compact = raw.upper().replace(" ", "")
+        for mon in topology.monitors:
+            if mon.monitor_id.upper() == compact or mon.device_name.upper() == compact:
+                return mon
+        return topology.primary_monitor()
+
+
+def _build_type_text_inputs(text: str, *, press_enter: bool = False) -> list[_INPUT]:
+    """Encode literal UTF-16 text into Win32 SendInput events, mapping newlines/tabs to VK keys."""
+    inputs: list[_INPUT] = []
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    enter_vk, _ = resolve_vk("enter")
+    enter_scan = int(ctypes.windll.user32.MapVirtualKeyW(enter_vk, 0))
+    tab_vk, _ = resolve_vk("tab")
+    tab_scan = int(ctypes.windll.user32.MapVirtualKeyW(tab_vk, 0))
+    for ch in normalized:
+        if ch == "\n":
+            inputs.append(_key_input(enter_vk, enter_scan, 0))
+            inputs.append(_key_input(enter_vk, enter_scan, KEYEVENTF_KEYUP))
+            continue
+        if ch == "\t":
+            inputs.append(_key_input(tab_vk, tab_scan, 0))
+            inputs.append(_key_input(tab_vk, tab_scan, KEYEVENTF_KEYUP))
+            continue
+        code_units = ch.encode("utf-16-le")
+        for i in range(0, len(code_units), 2):
+            cu = int.from_bytes(code_units[i : i + 2], "little")
+            inputs.append(_key_input(0, cu, KEYEVENTF_UNICODE))
+            inputs.append(_key_input(0, cu, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
+    if press_enter:
+        inputs.append(_key_input(enter_vk, enter_scan, 0))
+        inputs.append(_key_input(enter_vk, enter_scan, KEYEVENTF_KEYUP))
+    return inputs
+
+
+def _send_inputs(items: list[_INPUT]) -> int:
+    if not items:
+        return 0
+    arr = (_INPUT * len(items))(*items)
+    user32 = ctypes.windll.user32
+    sent = int(user32.SendInput(len(items), ctypes.byref(arr), ctypes.sizeof(_INPUT)))
+    return sent
+
+
+def _mouse_input(dx: int, dy: int, flags: int, mouse_data: int = 0) -> _INPUT:
+    inp = _INPUT()
+    inp.type = INPUT_MOUSE
+    inp.u.mi = _MOUSEINPUT(
+        dx=int(dx),
+        dy=int(dy),
+        mouseData=int(mouse_data) & 0xFFFFFFFF,
+        dwFlags=int(flags),
+        time=0,
+        dwExtraInfo=ctypes.c_void_p(VISOR_EXTRA_INFO),
+    )
+    return inp
+
+
+def _key_input(vk: int, scan: int, flags: int) -> _INPUT:
+    inp = _INPUT()
+    inp.type = INPUT_KEYBOARD
+    inp.u.ki = _KEYBDINPUT(
+        wVk=int(vk),
+        wScan=int(scan),
+        dwFlags=int(flags),
+        time=0,
+        dwExtraInfo=ctypes.c_void_p(VISOR_EXTRA_INFO),
+    )
+    return inp
+
+
+def _button_flags(button: MouseButton) -> tuple[int, int, int]:
+    if button == "left":
+        return MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0
+    if button == "right":
+        return MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0
+    if button == "middle":
+        return MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0
+    if button == "x1":
+        return MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON1
+    if button == "x2":
+        return MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON2
+    raise ValueError(f"Unsupported mouse button: {button}")
+
+
+class Win32InputExecutor:
+    """Executes discrete DesktopActions via documented Win32 SendInput with conflict guard."""
+
+    def __init__(
+        self,
+        ledger: HeldInputLedger,
+        *,
+        physical_takeover_px: int = 15,
+    ) -> None:
+        self.ledger = ledger
+        self.physical_takeover_px = physical_takeover_px
+        self._last_synthetic_cursor: tuple[int, int] | None = None
+        self._last_synthetic_ts_ns: int = 0
+
+    def detect_physical_mouse_conflict(self) -> tuple[bool, float]:
+        """Detect if the user moved the physical mouse away while Visor is actively driving."""
+        if self._last_synthetic_cursor is None:
+            return False, 0.0
+        # Only flag conflict if our last synthetic move was recent (< 2.5 seconds)
+        age_ms = (time.perf_counter_ns() - self._last_synthetic_ts_ns) / 1_000_000.0
+        if age_ms > 2500.0:
+            return False, 0.0
+        cx, cy = query_cursor_physical_pos()
+        lx, ly = self._last_synthetic_cursor
+        dist = math.hypot(cx - lx, cy - ly)
+        return dist >= float(self.physical_takeover_px), round(dist, 1)
+
+    def clear_synthetic_tracking(self) -> None:
+        self._last_synthetic_cursor = None
+        self._last_synthetic_ts_ns = 0
+
+    def get_synthetic_cursor_state(self) -> tuple[tuple[int, int] | None, int]:
+        return self._last_synthetic_cursor, self._last_synthetic_ts_ns
+
+    def release_all_holds(self, *, dry_run: bool = False) -> list[ReleaseEvent]:
+        """Atomically unwind every held mouse button and key in reverse order."""
+        plan = self.ledger.drain_release_plan()
+        self.clear_synthetic_tracking()
+        if dry_run or not plan:
+            return plan
+
+        inputs: list[_INPUT] = []
+        for ev in plan:
+            if ev.kind == "mouse_up":
+                _, up_flag, data = _button_flags(ev.target)  # type: ignore[arg-type]
+                inputs.append(_mouse_input(0, 0, up_flag, data))
+            else:
+                vk, ext = resolve_vk(ev.target)
+                scan = int(ctypes.windll.user32.MapVirtualKeyW(vk, 0))
+                flags = KEYEVENTF_KEYUP | (KEYEVENTF_EXTENDEDKEY if ext else 0)
+                inputs.append(_key_input(vk, scan, flags))
+        _send_inputs(inputs)
+        return plan
+
+    def execute(
+        self,
+        action: DesktopAction,
+        topology: DesktopTopology,
+        *,
+        dry_run: bool = True,
+        check_conflict: bool = True,
+        abort_event: threading.Event | None = None,
+    ) -> ExecutionResult:
+        t0 = time.perf_counter_ns()
+
+        if abort_event is not None and abort_event.is_set():
+            released = self.release_all_holds(dry_run=dry_run)
+            return ExecutionResult(
+                executed=False,
+                interrupted=True,
+                elapsed_ms=round((time.perf_counter_ns() - t0) / 1_000_000.0, 3),
+                detail="Aborted before execution; holds released.",
+                released_holds=tuple(f"{r.kind}:{r.target}" for r in released),
+            )
+
+        if check_conflict and not dry_run:
+            conflict, dist = self.detect_physical_mouse_conflict()
+            if conflict:
+                released = self.release_all_holds(dry_run=False)
+                return ExecutionResult(
+                    executed=False,
+                    interrupted=True,
+                    elapsed_ms=round((time.perf_counter_ns() - t0) / 1_000_000.0, 3),
+                    detail=f"Interrupted by physical mouse movement ({dist} px divergence); holds released.",
+                    released_holds=tuple(f"{r.kind}:{r.target}" for r in released),
+                )
+
+        target_px: tuple[int, int] | None = None
+        if action.x_norm is not None and action.y_norm is not None:
+            mon = _resolve_monitor_safe(topology, action.monitor_id)
+            target_px = normalized_to_monitor_px(mon, action.x_norm, action.y_norm)
+
+        if dry_run:
+            # Update held-input simulation cleanly only if explicitly testing; dry_run never touches OS.
+            return ExecutionResult(
+                executed=False,
+                interrupted=False,
+                elapsed_ms=round((time.perf_counter_ns() - t0) / 1_000_000.0, 3),
+                detail=f"Dry-run simulated {action.kind.value} (no OS input injected).",
+                target_px=target_px,
+            )
+
+        # Live SendInput path (only reached when user explicitly armed Visor AND policy allowed).
+        kind = action.kind
+        sent_count: int | None = None
+        if kind == ActionKind.MOVE_ABS:
+            if target_px is None:
+                raise ValueError("move_abs requires x_norm and y_norm")
+            sent_count = self._move_abs(topology, target_px)
+        elif kind == ActionKind.MOVE_REL:
+            dx = int(action.dx_px or 0)
+            dy = int(action.dy_px or 0)
+            sent_count = _send_inputs([_mouse_input(dx, dy, MOUSEEVENTF_MOVE)])
+            self._record_cursor()
+        elif kind in (
+            ActionKind.CLICK,
+            ActionKind.DOUBLE_CLICK,
+            ActionKind.TRIPLE_CLICK,
+            ActionKind.RIGHT_CLICK,
+            ActionKind.MIDDLE_CLICK,
+        ):
+            if target_px is not None:
+                self._move_abs(topology, target_px)
+            btn: MouseButton = action.button
+            clicks = 1
+            if kind == ActionKind.DOUBLE_CLICK:
+                clicks = 2
+            elif kind == ActionKind.TRIPLE_CLICK:
+                clicks = 3
+            elif kind == ActionKind.RIGHT_CLICK:
+                btn = "right"
+            elif kind == ActionKind.MIDDLE_CLICK:
+                btn = "middle"
+            down_f, up_f, data = _button_flags(btn)
+            seq: list[_INPUT] = []
+            for _ in range(clicks):
+                seq.append(_mouse_input(0, 0, down_f, data))
+                seq.append(_mouse_input(0, 0, up_f, data))
+            sent_count = _send_inputs(seq)
+            self._record_cursor()
+        elif kind == ActionKind.MOUSE_DOWN:
+            if target_px is not None:
+                self._move_abs(topology, target_px)
+            down_f, _, data = _button_flags(action.button)
+            self.ledger.record_mouse_down(action.button)
+            sent_count = _send_inputs([_mouse_input(0, 0, down_f, data)])
+            if sent_count == 0:
+                self.ledger.record_mouse_up(action.button)
+            self._record_cursor()
+        elif kind == ActionKind.MOUSE_UP:
+            if target_px is not None:
+                self._move_abs(topology, target_px)
+            _, up_f, data = _button_flags(action.button)
+            sent_count = _send_inputs([_mouse_input(0, 0, up_f, data)])
+            self.ledger.record_mouse_up(action.button)
+            self._record_cursor()
+        elif kind == ActionKind.DRAG:
+            if target_px is None or action.end_x_norm is None or action.end_y_norm is None:
+                raise ValueError("drag requires start (x_norm, y_norm) and end (end_x_norm, end_y_norm)")
+            end_mon = _resolve_monitor_safe(topology, action.end_monitor_id or action.monitor_id)
+            end_px = normalized_to_monitor_px(end_mon, action.end_x_norm, action.end_y_norm)
+            down_f, up_f, data = _button_flags(action.button)
+            self._move_abs(topology, target_px)
+            self.ledger.record_mouse_down(action.button)
+            interrupted_mid_drag = False
+            try:
+                sent_count = _send_inputs([_mouse_input(0, 0, down_f, data)])
+                steps = 8
+                for i in range(1, steps + 1):
+                    if abort_event is not None and abort_event.is_set():
+                        interrupted_mid_drag = True
+                        break
+                    if check_conflict:
+                        conflict, _ = self.detect_physical_mouse_conflict()
+                        if conflict:
+                            interrupted_mid_drag = True
+                            break
+                    ix = round(target_px[0] + (end_px[0] - target_px[0]) * (i / steps))
+                    iy = round(target_px[1] + (end_px[1] - target_px[1]) * (i / steps))
+                    self._move_abs(topology, (ix, iy))
+                    time.sleep(0.008)
+            finally:
+                _send_inputs([_mouse_input(0, 0, up_f, data)])
+                self.ledger.record_mouse_up(action.button)
+            if interrupted_mid_drag:
+                released = self.release_all_holds(dry_run=False)
+                return ExecutionResult(
+                    executed=False,
+                    interrupted=True,
+                    elapsed_ms=round((time.perf_counter_ns() - t0) / 1_000_000.0, 3),
+                    detail="Drag interrupted mid-flight by user/stop; button released cleanly.",
+                    target_px=target_px,
+                    released_holds=tuple(f"{r.kind}:{r.target}" for r in released),
+                )
+        elif kind == ActionKind.SCROLL:
+            if target_px is not None:
+                self._move_abs(topology, target_px)
+            direction = action.direction or "down"
+            detents = max(1, round(action.magnitude_px / 100.0))
+            delta = detents * WHEEL_DELTA
+            if direction == "up":
+                sent_count = _send_inputs([_mouse_input(0, 0, MOUSEEVENTF_WHEEL, delta)])
+            elif direction == "down":
+                sent_count = _send_inputs([_mouse_input(0, 0, MOUSEEVENTF_WHEEL, -delta)])
+            elif direction == "right":
+                sent_count = _send_inputs([_mouse_input(0, 0, MOUSEEVENTF_HWHEEL, delta)])
+            elif direction == "left":
+                sent_count = _send_inputs([_mouse_input(0, 0, MOUSEEVENTF_HWHEEL, -delta)])
+        elif kind == ActionKind.KEY_PRESS:
+            if not action.key:
+                raise ValueError("key_press requires key")
+            vk, ext = resolve_vk(action.key)
+            scan = int(ctypes.windll.user32.MapVirtualKeyW(vk, 0))
+            ext_f = KEYEVENTF_EXTENDEDKEY if ext else 0
+            sent_count = _send_inputs(
+                [_key_input(vk, scan, ext_f), _key_input(vk, scan, ext_f | KEYEVENTF_KEYUP)]
+            )
+        elif kind == ActionKind.KEY_DOWN:
+            if not action.key:
+                raise ValueError("key_down requires key")
+            vk, ext = resolve_vk(action.key)
+            scan = int(ctypes.windll.user32.MapVirtualKeyW(vk, 0))
+            ext_f = KEYEVENTF_EXTENDEDKEY if ext else 0
+            self.ledger.record_key_down(action.key)
+            sent_count = _send_inputs([_key_input(vk, scan, ext_f)])
+            if sent_count == 0:
+                self.ledger.record_key_up(action.key)
+        elif kind == ActionKind.KEY_UP:
+            if not action.key:
+                raise ValueError("key_up requires key")
+            vk, ext = resolve_vk(action.key)
+            scan = int(ctypes.windll.user32.MapVirtualKeyW(vk, 0))
+            ext_f = KEYEVENTF_EXTENDEDKEY if ext else 0
+            sent_count = _send_inputs([_key_input(vk, scan, ext_f | KEYEVENTF_KEYUP)])
+            self.ledger.record_key_up(action.key)
+        elif kind == ActionKind.HOTKEY:
+            if not action.keys:
+                raise ValueError("hotkey requires non-empty keys list")
+            resolved = [(k, *resolve_vk(k)) for k in action.keys]
+            sent_total = 0
+            try:
+                for k, vk, ext in resolved:
+                    scan = int(ctypes.windll.user32.MapVirtualKeyW(vk, 0))
+                    self.ledger.record_key_down(k)
+                    sent_total += _send_inputs([_key_input(vk, scan, KEYEVENTF_EXTENDEDKEY if ext else 0)])
+            finally:
+                for k, vk, ext in reversed(resolved):
+                    scan = int(ctypes.windll.user32.MapVirtualKeyW(vk, 0))
+                    _send_inputs(
+                        [_key_input(vk, scan, KEYEVENTF_KEYUP | (KEYEVENTF_EXTENDEDKEY if ext else 0))]
+                    )
+                    self.ledger.record_key_up(k)
+            sent_count = sent_total
+        elif kind == ActionKind.TYPE_TEXT:
+            if target_px is not None:
+                self._move_abs(topology, target_px)
+                down_f, up_f, data = _button_flags("left")
+                _send_inputs([_mouse_input(0, 0, down_f, data), _mouse_input(0, 0, up_f, data)])
+                self._record_cursor()
+                time.sleep(0.025)
+            text = action.text or ""
+            inputs = _build_type_text_inputs(text, press_enter=action.press_enter)
+            sent_count = _send_inputs(inputs) if inputs else 1
+        elif kind == ActionKind.WAIT:
+            remaining_s = min(action.wait_ms, 5000) / 1000.0
+            deadline = time.monotonic() + remaining_s
+            while time.monotonic() < deadline:
+                if abort_event is not None and abort_event.is_set():
+                    return ExecutionResult(
+                        executed=False,
+                        interrupted=True,
+                        elapsed_ms=round((time.perf_counter_ns() - t0) / 1_000_000.0, 3),
+                        detail="Wait interrupted immediately by stop/conflict.",
+                        target_px=target_px,
+                    )
+                time.sleep(min(0.015, max(0.0, deadline - time.monotonic())))
+        else:
+            return ExecutionResult(
+                executed=False,
+                interrupted=False,
+                elapsed_ms=round((time.perf_counter_ns() - t0) / 1_000_000.0, 3),
+                detail=f"Non-input action '{kind.value}' handled outside SendInput.",
+                target_px=target_px,
+            )
+
+        if sent_count == 0:
+            return ExecutionResult(
+                executed=False,
+                interrupted=False,
+                elapsed_ms=round((time.perf_counter_ns() - t0) / 1_000_000.0, 3),
+                detail=f"SendInput returned 0 for {kind.value} (likely blocked by Windows UIPI / security boundary).",
+                target_px=target_px,
+            )
+
+        return ExecutionResult(
+            executed=True,
+            interrupted=False,
+            elapsed_ms=round((time.perf_counter_ns() - t0) / 1_000_000.0, 3),
+            detail=f"Executed {kind.value}.",
+            target_px=target_px,
+        )
+
+    def _move_abs(self, topology: DesktopTopology, target_px: tuple[int, int]) -> int:
+        ax, ay = physical_px_to_virtual_desk_abs(topology.virtual_bounds, target_px[0], target_px[1])
+        sent = _send_inputs(
+            [
+                _mouse_input(
+                    ax,
+                    ay,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                )
+            ]
+        )
+        self._last_synthetic_cursor = target_px
+        self._last_synthetic_ts_ns = time.perf_counter_ns()
+        return sent
+
+    def _record_cursor(self) -> None:
+        self._last_synthetic_cursor = query_cursor_physical_pos()
+        self._last_synthetic_ts_ns = time.perf_counter_ns()

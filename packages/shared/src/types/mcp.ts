@@ -573,6 +573,166 @@ export const DEFAULT_TOOLS: HmanToolDefinition[] = [
     permissionLevel: PermissionLevel.Gated,
     requiresConfirmation: true,
   },
+  {
+    name: 'desktop_observe',
+    description:
+      'Capture a RAM-only screenshot or 1:1 high-res zoom crop of the member Windows desktop via the local .HMAN bridge, returning display topology, cursor coordinates, foreground window & elevation status, and optional WinRT OCR.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        monitor_id: {
+          type: 'string',
+          description: 'Target monitor (e.g. DISPLAY1 or DISPLAY2). Defaults to cursor monitor.',
+        },
+        target_width: {
+          type: 'number',
+          description: 'Downscale width in pixels (default 1280).',
+          default: 1280,
+        },
+        crop_x_norm: {
+          type: 'number',
+          description: 'Optional 1:1 crop center X (0..999).',
+        },
+        crop_y_norm: {
+          type: 'number',
+          description: 'Optional 1:1 crop center Y (0..999).',
+        },
+        include_ocr: {
+          type: 'boolean',
+          description: 'Include warm WinRT OCR text & normalized word boxes.',
+          default: false,
+        },
+        include_uia_focus: {
+          type: 'boolean',
+          description: 'Include bounded <=25ms UI Automation focused control metadata.',
+          default: false,
+        },
+      },
+    },
+    permissionLevel: PermissionLevel.Standard,
+    requiresConfirmation: false,
+  },
+  {
+    name: 'desktop_ocr',
+    description:
+      'Run warm in-memory Windows.Media.Ocr on a full monitor or 1:1 high-res crop via the local .HMAN bridge.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        monitor_id: {
+          type: 'string',
+          description: 'Target monitor (e.g. DISPLAY1 or DISPLAY2).',
+        },
+        crop_x_norm: {
+          type: 'number',
+          description: 'Optional 1:1 crop center X (0..999).',
+        },
+        crop_y_norm: {
+          type: 'number',
+          description: 'Optional 1:1 crop center Y (0..999).',
+        },
+      },
+    },
+    permissionLevel: PermissionLevel.Standard,
+    requiresConfirmation: false,
+  },
+  {
+    name: 'desktop_annotate',
+    description:
+      'Draw a click-through visual highlight box, reticle, or arrow on the member desktop without clicking, or clear existing marks.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        clear: {
+          type: 'boolean',
+          description: 'Clear all active desktop annotations.',
+          default: false,
+        },
+        monitor_id: {
+          type: 'string',
+          description: 'Target monitor (e.g. DISPLAY1 or DISPLAY2).',
+        },
+        label: {
+          type: 'string',
+          description: 'Short label for the visual callout.',
+        },
+        box_norm: {
+          type: 'array',
+          items: { type: 'number' },
+          description: 'Bounding box [x1, y1, x2, y2] in 0..999 monitor space.',
+        },
+        point_norm: {
+          type: 'array',
+          items: { type: 'number' },
+          description: 'Point [x, y] in 0..999 monitor space.',
+        },
+      },
+    },
+    permissionLevel: PermissionLevel.Standard,
+    requiresConfirmation: false,
+  },
+  {
+    name: 'desktop_act',
+    description:
+      'Propose a safety-gated Windows mouse or keyboard action via the local .HMAN bridge. Always obeys dry_run, UIPI/Bitdefender/Secure Desktop boundaries, focus checks, re-observe-before-submit, and member confirmation gates. Cannot self-arm.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: {
+          type: 'string',
+          description:
+            'Action kind (click, double_click, right_click, move_abs, drag, scroll, type_text, key_press, hotkey, wait, yield_to_user).',
+        },
+        intent: {
+          type: 'string',
+          description: 'Concise operator intent for policy & audit logging.',
+        },
+        monitor_id: {
+          type: 'string',
+          description: 'Target monitor (e.g. DISPLAY1 or DISPLAY2).',
+        },
+        x_norm: { type: 'number', description: 'Normalized X coordinate (0..999).' },
+        y_norm: { type: 'number', description: 'Normalized Y coordinate (0..999).' },
+        text: { type: 'string', description: 'Literal text for type_text.' },
+        key: { type: 'string', description: 'Named key for key_press.' },
+        keys: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Key chord for hotkey (e.g. ["ctrl", "l"]).',
+        },
+      },
+      required: ['kind', 'intent'],
+    },
+    permissionLevel: PermissionLevel.Gated,
+    requiresConfirmation: true,
+  },
+  {
+    name: 'desktop_stop_and_release',
+    description:
+      'Immediately stop active desktop automation, unwind all held keys/mouse buttons LIFO, and clear pending actions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        reason: {
+          type: 'string',
+          description: 'Reason for emergency stop.',
+        },
+      },
+    },
+    permissionLevel: PermissionLevel.Standard,
+    requiresConfirmation: false,
+  },
+  {
+    name: 'desktop_task_status',
+    description:
+      'Read current .HMAN Desktop Hands state including Five-Gate status, armed mode, foreground window, active task, and pending confirmation count.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+    permissionLevel: PermissionLevel.Standard,
+    requiresConfirmation: false,
+  },
 ];
 
 // Re-export PermissionLevel for convenience

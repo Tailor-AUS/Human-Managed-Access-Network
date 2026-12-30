@@ -293,6 +293,316 @@ export const hman = {
     const blob = await r.blob()
     return URL.createObjectURL(blob)
   },
+
+  // Desktop Hands — Five-Gate Windows observation & gated actuation
+  async desktopState(): Promise<DesktopHandsState> {
+    return j(await fetch(`${BASE}/api/desktop/state`, { headers: authHeaders() }))
+  },
+
+  async desktopObserve(opts: {
+    monitor_id?: string
+    target_width?: number
+    quality?: number
+    crop_x_norm?: number
+    crop_y_norm?: number
+    force_fresh?: boolean
+    include_ocr?: boolean
+  } = {}): Promise<DesktopFramePayload> {
+    return j(
+      await fetch(`${BASE}/api/desktop/observe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify(opts),
+      }),
+    )
+  },
+
+  async desktopOcr(opts: {
+    monitor_id?: string
+    crop_x_norm?: number
+    crop_y_norm?: number
+  } = {}): Promise<DesktopOcrResult> {
+    return j(
+      await fetch(`${BASE}/api/desktop/ocr`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify(opts),
+      }),
+    )
+  },
+
+  async desktopAnnotate(opts: {
+    clear?: boolean
+    monitor_id?: string
+    label?: string
+    box_norm?: [number, number, number, number]
+    point_norm?: [number, number]
+  }): Promise<{ cleared: boolean; annotations: DesktopAnnotation[]; overlay_enabled: boolean }> {
+    return j(
+      await fetch(`${BASE}/api/desktop/annotate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify(opts),
+      }),
+    )
+  },
+
+  async desktopRunTask(goal: string, monitorId?: string): Promise<{ started: Record<string, unknown>; state: DesktopHandsState }> {
+    return j(
+      await fetch(`${BASE}/api/desktop/tasks/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify({ goal, monitor_id: monitorId, source_modality: 'typed' }),
+      }),
+    )
+  },
+
+  async desktopTaskControl(op: 'pause' | 'resume' | 'stop' | 'complete' | 'status', taskId?: string): Promise<{ outcome: Record<string, unknown>; state: DesktopHandsState }> {
+    return j(
+      await fetch(`${BASE}/api/desktop/tasks/control`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify({ op, task_id: taskId }),
+      }),
+    )
+  },
+
+  async desktopSetMode(opts: {
+    armed_mode?: DesktopArmedMode
+    overlay_enabled?: boolean
+    allow_cloud_escalation?: boolean
+    resume_active_task?: boolean
+  }): Promise<{ outcome: Record<string, unknown>; state: DesktopHandsState }> {
+    return j(
+      await fetch(`${BASE}/api/desktop/mode`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify(opts),
+      }),
+    )
+  },
+
+  async desktopResolveConfirmation(confirmationId: string, approved: boolean): Promise<{ outcome: Record<string, unknown>; state: DesktopHandsState }> {
+    return j(
+      await fetch(`${BASE}/api/desktop/confirmations/${encodeURIComponent(confirmationId)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify({ approved }),
+      }),
+    )
+  },
+
+  async desktopStop(reason = 'Member emergency stop'): Promise<{ stop: Record<string, unknown>; state: DesktopHandsState }> {
+    return j(
+      await fetch(`${BASE}/api/desktop/stop`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify({ reason }),
+      }),
+    )
+  },
+
+  async desktopVoiceCommand(audio: Blob, monitorId?: string, dispatch = true): Promise<{
+    voice_command: {
+      accepted: boolean
+      gate5_enrolled: boolean
+      gate5_armed: boolean
+      gate5_passing: boolean
+      score: number | null
+      transcript: string
+      confidence?: number
+      needs_review?: boolean
+      backend?: string
+      transcribe_ms?: number
+      reason?: string
+    }
+    state: DesktopHandsState
+  }> {
+    const form = new FormData()
+    form.append('audio', audio, 'desktop_cmd.webm')
+    if (monitorId) form.append('monitor_id', monitorId)
+    form.append('dispatch', String(dispatch))
+    return j(
+      await fetch(`${BASE}/api/desktop/voice/command`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: form,
+      }),
+    )
+  },
+
+  async desktopUpdateBackend(opts: {
+    provider?: string
+    allow_cloud_escalation?: boolean
+    fast_action_model?: string
+    voice_live_model?: string
+    custom_base_url?: string
+  }): Promise<{ outcome: Record<string, unknown>; state: DesktopHandsState }> {
+    return j(
+      await fetch(`${BASE}/api/desktop/backend`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify(opts),
+      }),
+    )
+  },
+
+  async desktopStartOllama(): Promise<{ outcome: { ok?: boolean; message?: string; error?: string }; state: DesktopHandsState }> {
+    return j(
+      await fetch(`${BASE}/api/desktop/ollama/start`, {
+        method: 'POST',
+        headers: authHeaders(),
+      }),
+    )
+  },
+}
+
+export type DesktopArmedMode = 'dry_run' | 'confirm_each' | 'armed_guarded'
+
+export interface DesktopMonitor {
+  monitor_id: string
+  device_name: string
+  is_primary: boolean
+  bounds: { left: number; top: number; width: number; height: number }
+  dpi: string
+  scale: number
+}
+
+export interface DesktopAnnotation {
+  id: string
+  monitor_id: string
+  label: string
+  box_norm: [number, number, number, number] | null
+  point_norm: [number, number] | null
+  color: string
+  ttl_remaining_s: number
+}
+
+export interface DesktopConfirmation {
+  confirmation_id: string
+  task_id: string | null
+  action: Record<string, unknown>
+  reason: string
+  rule_id: string
+  target_process: string
+  target_title: string
+  age_s: number
+  target_crop_b64?: string
+}
+
+export interface DesktopHandsState {
+  armed_mode: DesktopArmedMode
+  allow_cloud_escalation: boolean
+  overlay_enabled: boolean
+  overlay_error: string | null
+  input_monitor_active: boolean
+  stop_hotkey: string
+  reobserved_since_last_mutation: boolean
+  five_gates: {
+    gate1_deliberate: boolean
+    gate2_local_only: boolean
+    gate3_inner_voice: boolean
+    gate4_non_invasive: boolean
+    gate5_enrolled: boolean
+    gate5_armed: boolean
+  }
+  topology: {
+    fingerprint: string
+    monitors: DesktopMonitor[]
+  }
+  cursor: { monitor_id: string; px: number; py: number; x_norm: number; y_norm: number }
+  foreground: {
+    hwnd: number
+    pid: number
+    process_name: string
+    window_title: string
+    is_elevated: boolean
+    on_secure_desktop: boolean
+    inspect_ms: number
+  }
+  held_inputs: string[]
+  annotations: DesktopAnnotation[]
+  pending_confirmations: DesktopConfirmation[]
+  active_task: {
+    task_id: string
+    goal: string
+    status: string
+    source_modality: string
+    active_monitor: string | null
+    resume_notes: string | null
+    updated_at: string
+  } | null
+  recent_tasks: Array<{
+    task_id: string
+    goal: string
+    status: string
+    source_modality: string
+    active_monitor: string | null
+    updated_at: string
+  }>
+  recent_latencies: Array<Record<string, unknown>>
+  agent: {
+    state: string
+    phase: string
+    goal: string
+    monitor_id: string
+    step_count: number
+    last_message: string
+    last_error: string | null
+    model: string
+    provider: string
+    last_step_latency: Record<string, number>
+    last_planned_action: Record<string, unknown> | null
+    last_planned_action_crop_b64?: string
+  }
+  voice: {
+    device_name: string
+    whisper?: {
+      available: boolean
+      loaded: boolean
+      model: string | null
+      device: string | null
+    }
+  }
+  backend: {
+    provider: string
+    allow_cloud_escalation: boolean
+    voice_live_model: string
+    fast_action_model: string
+    custom_base_url: string
+    ollama_models: string[]
+    ollama_installed: boolean
+    readiness: {
+      provider: string
+      ready: boolean
+      credential_env: string
+      notes: string
+    }
+  }
+  audit_tail: Array<{ seq: number; ts: string; event: string; gate?: number; hash: string }>
+}
+
+export interface DesktopFramePayload {
+  monitor_id: string
+  is_crop: boolean
+  width: number
+  height: number
+  mime_type: string
+  size_kb: number
+  image_base64: string
+  cursor: { px: number; py: number; x_norm: number; y_norm: number }
+  foreground: { process_name: string; window_title: string; is_elevated: boolean }
+  latency_ms: Record<string, number>
+}
+
+export interface DesktopOcrResult {
+  ok: boolean
+  monitor_id?: string
+  text: string
+  words: Array<{ text: string; cx_norm?: number; cy_norm?: number }>
+  ocr_ms?: number
+  wall_ms?: number
+  error?: string
 }
 
 export interface SensorStatus {

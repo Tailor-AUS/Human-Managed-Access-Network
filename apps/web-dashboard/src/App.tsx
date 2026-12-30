@@ -6,6 +6,7 @@ import {
   SubconsciousPage,
   OnboardingPage,
   MemoryPage,
+  DesktopHandsPage,
   SettingsPage,
   PairPage,
   RedeemPage,
@@ -37,6 +38,7 @@ function App() {
         <Route index element={<SubconsciousPage />} />
         <Route path="onboarding" element={<OnboardingPage />} />
         <Route path="memory" element={<MemoryPage />} />
+        <Route path="desktop" element={<DesktopHandsPage />} />
         <Route path="settings" element={<SettingsPage />} />
         {/* Governance routes (gates/vaults/requests/audit/delegations) are
             intentionally removed from nav until they have real backing data.
