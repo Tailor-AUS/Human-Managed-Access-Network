@@ -1362,6 +1362,7 @@ class DesktopAgentRunner:
                         action = action.model_copy(update={"press_enter": True})
 
                     # Stuck-loop guard: detect identical repeated actions with negligible screen change
+                    # (or blind identical untargeted type_text repeating 3x despite tiny cursor/ad flicker)
                     act_sig = (
                         action.kind.value,
                         action.monitor_id,
@@ -1372,7 +1373,12 @@ class DesktopAgentRunner:
                         (action.key or "").lower(),
                         action.text or "",
                     )
-                    if steps_in_run > 1 and act_sig == last_action_sig and sample.change_ratio < 0.0002:
+                    low_change = sample.change_ratio < 0.0002 or (
+                        action.kind == ActionKind.TYPE_TEXT
+                        and action.x_norm is None
+                        and sample.change_ratio < 0.003
+                    )
+                    if steps_in_run > 1 and act_sig == last_action_sig and low_change:
                         repeat_noop_count += 1
                         if repeat_noop_count >= 2:
                             self._finish_state(
@@ -1382,9 +1388,14 @@ class DesktopAgentRunner:
                                 f"Paused: repeated {action.kind.value} produced no visible screen change.",
                             )
                             return
-                        self._history_lines.append(
-                            "WARNING: Previous action produced no screen change; try a different target, hotkey, or request_high_res_crop."
-                        )
+                        if action.kind == ActionKind.TYPE_TEXT and fg_proc_low in ("chrome.exe", "msedge.exe", "firefox.exe"):
+                            self._history_lines.append(
+                                'WARNING: type_text had no effect because no input was focused! Emit {"action":"hotkey","keys":["ctrl","l"],"intent":"Focus address bar"} FIRST.'
+                            )
+                        else:
+                            self._history_lines.append(
+                                "WARNING: Previous action produced no screen change; try a different target, hotkey, or request_high_res_crop."
+                            )
                     else:
                         repeat_noop_count = 0
                     last_action_sig = act_sig
@@ -1524,6 +1535,15 @@ class DesktopAgentRunner:
                         self._history_lines.append(
                             f"Step {self._step_count}: draw_path ({action.intent or 'Drew shapes in Paint'}) -> executed (drawing complete; emit done unless more edits were requested)"
                         )
+                    elif action.kind == ActionKind.HOTKEY and action.keys:
+                        combo = "+".join(k.lower() for k in action.keys)
+                        self._history_lines.append(
+                            f"Step {self._step_count}: hotkey {combo} ({action.intent or 'ok'}) -> executed"
+                        )
+                    elif action.kind == ActionKind.TYPE_TEXT and action.press_enter:
+                        self._history_lines.append(
+                            f"Step {self._step_count}: type_text '{(action.text or '')[:40]}' + Enter -> executed"
+                        )
                     else:
                         self._history_lines.append(
                             f"Step {self._step_count}: {action.kind.value} ({action.intent or 'ok'}) -> executed"
@@ -1625,6 +1645,14 @@ class DesktopAgentRunner:
                         for p in proposals
                     ):
                         settle_s = 0.45
+                    elif any(
+                        p.action is not None
+                        and p.action.kind == ActionKind.TYPE_TEXT
+                        and p.action.press_enter
+                        and fg_proc_low in ("chrome.exe", "msedge.exe", "firefox.exe")
+                        for p in proposals
+                    ):
+                        settle_s = 0.85
                     if should_continue_loop and not self._sleep_interruptible(settle_s, run_abort):
                         break
 

@@ -1404,6 +1404,7 @@ _VISION_SYSTEM_PROMPT: str = "\n".join(
         "- Highlight/point/show WITHOUT clicking -> ALWAYS annotate_screen with tight box_norm (e.g. taskbar box_norm=[0,965,999,999]); NEVER click.",
         "- Open/launch/switch app -> emit launch_app with exact name from APPS (or click window center if open; if unlisted, press_key win then type_text with press_enter=true when start_menu_open=True). Never emit done until the app is visibly open/foreground.",
         "- Clicking inside FOREGROUND app: use exact OCR @(x,y) coords when available, strictly inside window_box=[x1,y1,x2,y2]. Never click a neighbouring window.",
+        '- Browser search or URL navigation (chrome.exe/msedge.exe/firefox.exe): once the browser is FOREGROUND, ALWAYS emit {"action":"hotkey","keys":["ctrl","l"],"intent":"Focus address bar"} FIRST (unless RECENT STEPS already shows hotkey ctrl+l or ctrl+t -> executed!), then emit {"action":"type_text","text":"<query or url>","press_enter":true,"intent":"Search"} on the next step, then emit done once results load.',
         "- Drawing in Paint: ALWAYS emit draw_subject with monitor_id, box=<Paint canvas_box>, and subject=<what to draw> (this runs the local Gemma 4 SVG artist for crisp recognizable drawings!). If RECENT STEPS shows draw_path -> executed, IMMEDIATELY emit done!",
         "- Never bypass UAC, Bitdefender, Windows Security, or password managers -> yield_to_user.",
         "- If RECENT STEPS says previous action caused no screen change, try a different target, hotkey, or request_high_res_crop.",
