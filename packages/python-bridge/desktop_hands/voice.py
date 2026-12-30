@@ -439,6 +439,14 @@ class WarmLocalWhisperTranscriber:
 
     def transcribe_audio_f32(self, audio_f32: np.ndarray) -> dict[str, Any]:
         t0 = time.perf_counter_ns()
+        if audio_f32.size == 0 or float(np.sqrt(np.mean(audio_f32.astype(np.float32) ** 2))) < 0.0015:
+            return {
+                "ok": False,
+                "transcript": "",
+                "confidence": 0.0,
+                "backend": f"faster_whisper ({self._model_name or 'cpu'})",
+                "transcribe_ms": round((time.perf_counter_ns() - t0) / 1e6, 2),
+            }
         if not self._ensure_loaded():
             return {
                 "ok": False,
@@ -456,10 +464,13 @@ class WarmLocalWhisperTranscriber:
                 segs_iter, _info = model.transcribe(
                     audio_f32,
                     language="en",
-                    beam_size=2,
+                    beam_size=1,
                     best_of=1,
                     temperature=0.0,
                     vad_filter=False,
+                    no_speech_threshold=0.6,
+                    compression_ratio_threshold=2.2,
+                    max_new_tokens=48,
                     condition_on_previous_text=False,
                     initial_prompt=_WHISPER_DESKTOP_PROMPT,
                 )
