@@ -297,4 +297,133 @@ def test_spoken_repeated_punctuated_open_edge_resolves_to_start_launch():
     s2 = _resolve_target_app_status("Open, edge, open edge.", wins, "SearchHost.exe | Search | start_menu_open=True")
     assert s2 is not None and "press_enter=true" in s2 and "'edge'" in s2
 
+    s3 = _resolve_target_app_status("open an edge browser", wins, "chrome.exe | .HMAN | start_menu_open=False")
+    assert s3 is not None and "NOT_OPEN" in s3 and "'edge'" in s3
+
+
+def test_direct_app_launch_parser_and_allowlist_policy():
+    from desktop_hands.actions import ActionKind, DesktopAction
+    from desktop_hands.executor import parse_direct_app_launch_goal
+    from desktop_hands.policy import ForegroundContext, PolicyVerdict, SafetyPolicyEngine
+
+    # Spoken & typed phrasing variants for Microsoft Edge
+    assert parse_direct_app_launch_goal("open edge") == ("edge", False)
+    assert parse_direct_app_launch_goal("Open, edge, open edge.") == ("edge", False)
+    assert parse_direct_app_launch_goal("open an edge browser") == ("edge", False)
+    assert parse_direct_app_launch_goal("open the edge browser") == ("edge", False)
+    assert parse_direct_app_launch_goal("please open microsoft edge") == ("edge", False)
+    assert parse_direct_app_launch_goal("open a new edge window") == ("edge", True)
+
+    # Multi-step or unsafe goals MUST NOT trigger direct launch fast-path
+    assert parse_direct_app_launch_goal("open edge and go to xero.com") is None
+    assert parse_direct_app_launch_goal("open powershell") is None
+    assert parse_direct_app_launch_goal("open cmd") is None
+    assert parse_direct_app_launch_goal("open bitdefender") is None
+
+    # Policy allows allowlisted LAUNCH_APP cleanly and blocks non-allowlisted apps
+    engine = SafetyPolicyEngine()
+    chrome_fg = ForegroundContext(hwnd=1, pid=1, process_name="chrome.exe", window_title="Dashboard")
+    edge_act = DesktopAction(kind=ActionKind.LAUNCH_APP, app_name="edge", intent="Open Microsoft Edge")
+    assert engine.evaluate(edge_act, chrome_fg).verdict == PolicyVerdict.ALLOW
+
+    rogue_act = DesktopAction(kind=ActionKind.LAUNCH_APP, app_name="powershell", intent="Open PowerShell")
+    rogue_dec = engine.evaluate(rogue_act, chrome_fg)
+    assert rogue_dec.verdict == PolicyVerdict.BLOCK_AND_YIELD
+    assert rogue_dec.rule_id == "unapproved_app_launch"
+
+    # Security surface boundary still blocks even allowlisted launch
+    bd_fg = ForegroundContext(hwnd=2, pid=2, process_name="seccenter.exe", window_title="Bitdefender")
+    assert engine.evaluate(edge_act, bd_fg).verdict == PolicyVerdict.BLOCK_AND_YIELD
+
+
+def test_open_edge_fast_path_executes_without_approval_in_armed_guarded(isolated_desktop_service, monkeypatch, tmp_path: Path):
+    import time
+    from desktop_hands.actions import ActionKind
+    from desktop_hands.policy import ForegroundContext
+
+    svc, _pings, _tmp = isolated_desktop_service
+    fake_exe = tmp_path / "msedge.exe"
+    fake_exe.write_bytes(b"")
+    monkeypatch.setattr("desktop_hands.agent.resolve_safe_app_executable", lambda k: fake_exe if k == "edge" else None)
+
+    fg_proc = {"name": "chrome.exe"}
+
+    def _fake_fg():
+        return ForegroundContext(hwnd=10, pid=10, process_name=fg_proc["name"], window_title="Chrome"), 0.1
+
+    monkeypatch.setattr("desktop_hands.service.inspect_foreground_window", _fake_fg)
+    monkeypatch.setattr("desktop_hands.agent.inspect_foreground_window", _fake_fg)
+
+    launched: list[str] = []
+
+    def _fake_exec(action, _topo, *, dry_run=True, **_kw):
+        if dry_run:
+            return type("Res", (), {"executed": False, "interrupted": False, "elapsed_ms": 0.2, "detail": "dry_run", "target_px": None})()
+        if action.kind == ActionKind.LAUNCH_APP:
+            launched.append(str(action.app_name))
+            fg_proc["name"] = "msedge.exe"
+            return type("Res", (), {"executed": True, "interrupted": False, "elapsed_ms": 1.2, "detail": "Launched Microsoft Edge.", "target_px": None})()
+        raise AssertionError(f"Unexpected action: {action}")
+
+    monkeypatch.setattr(svc.executor, "execute", _fake_exec)
+
+    # 1. In dry_run, "open edge" previews cleanly and launches NOTHING
+    svc.run_agent_task({"goal": "open edge"})
+    for _ in range(40):
+        if svc.agent.get_status()["state"] != "running":
+            break
+        time.sleep(0.025)
+    assert svc.agent.get_status()["state"] == "dry_run_preview"
+    assert launched == []
+
+    # 2. In armed_guarded, "Open, edge, open edge." launches Edge directly with ZERO confirmation prompts!
+    svc.set_mode({"armed_mode": "armed_guarded"})
+    svc.run_agent_task({"goal": "Open, edge, open edge.", "source_modality": "voice"})
+    for _ in range(60):
+        if svc.agent.get_status()["state"] != "running":
+            break
+        time.sleep(0.025)
+    st = svc.agent.get_status()
+    assert st["state"] == "completed"
+    assert "Microsoft Edge" in st["last_message"]
+    assert launched == ["edge"]
+    assert svc.pending_confirmations == {}
+
+
+def test_clippy_widget_headless_helpers_and_multi_monitor_dock():
+    import wave as _wave
+    from desktop_hands.coordinates import MonitorInfo, Rect, build_topology_from_monitors
+    from desktop_hands.widget import (
+        compute_widget_dock_position,
+        encode_pcm_wav_bytes,
+        format_widget_status_line,
+        next_primary_armed_mode,
+    )
+
+    topo = build_topology_from_monitors(
+        [
+            MonitorInfo("DISPLAY1", r"\\.\DISPLAY1", True, Rect(0, 0, 3440, 1440), Rect(0, 0, 3440, 1392)),
+            MonitorInfo("DISPLAY2", r"\\.\DISPLAY2", False, Rect(0, -1440, 3440, 1440), Rect(0, -1440, 3440, 1392)),
+        ]
+    )
+    x, y = compute_widget_dock_position(topo, 246, 62)
+    assert x == 3440 - 246 - 22
+    assert y == 1392 - 62 - 22
+
+    wav = encode_pcm_wav_bytes(np.zeros(1600, dtype=np.float32), sample_rate=16000)
+    with _wave.open(io.BytesIO(wav), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getframerate() == 16000
+        assert wf.getnframes() == 1600
+
+    assert next_primary_armed_mode("dry_run") == "armed_guarded"
+    assert next_primary_armed_mode("confirm_each") == "armed_guarded"
+    assert next_primary_armed_mode("armed_guarded") == "dry_run"
+
+    assert "Armed" in format_widget_status_line({"armed_mode": "armed_guarded", "agent": {"state": "idle"}})
+    assert "Opened Microsoft Edge" in format_widget_status_line(
+        {"armed_mode": "armed_guarded", "agent": {"state": "completed", "last_message": "Opened Microsoft Edge."}}
+    )
+
+
 

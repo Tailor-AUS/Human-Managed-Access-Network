@@ -311,21 +311,30 @@ export function DesktopHandsPage() {
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="inline-flex rounded-lg border border-border bg-background p-1 gap-1">
-            {(['dry_run', 'confirm_each', 'armed_guarded'] as DesktopArmedMode[]).map((m) => (
+            {(['dry_run', 'armed_guarded', 'confirm_each'] as DesktopArmedMode[]).map((m) => (
               <button
                 key={m}
                 type="button"
                 disabled={busy}
                 onClick={() => void handleModeChange(m)}
+                title={
+                  m === 'dry_run'
+                    ? 'Preview planned actions without OS input'
+                    : m === 'armed_guarded'
+                      ? 'Auto-executes routine actions with no approval popups; only confirms Send/Delete/Pay/Install/Security'
+                      : 'Pause and ask for approval before every single click/keystroke'
+                }
                 className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors ${
                   mode === m
                     ? m === 'dry_run'
                       ? 'bg-primary text-white'
-                      : 'bg-amber-500 text-black'
+                      : m === 'armed_guarded'
+                        ? 'bg-green-600 text-white'
+                        : 'bg-amber-500 text-black'
                     : 'text-text-secondary hover:text-white'
                 }`}
               >
-                {m === 'dry_run' ? 'Dry Run' : m === 'confirm_each' ? 'Confirm Each' : 'Armed Guarded'}
+                {m === 'dry_run' ? 'Dry Run' : m === 'armed_guarded' ? 'Armed (Auto)' : 'Confirm Each'}
               </button>
             ))}
           </div>
@@ -414,6 +423,22 @@ export function DesktopHandsPage() {
             {g5Busy ? 'Unlocking…' : 'Unlock Gate 5'}
           </button>
         </form>
+      )}
+
+      {/* Helpful banner if member is in Confirm Each mode */}
+      {mode === 'confirm_each' && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs">
+          <span className="text-amber-200">
+            <strong>Confirm Each</strong> pauses before every single click/keystroke. Switch to <strong>Armed (Auto)</strong> to run routine commands like &ldquo;open edge&rdquo; with zero approval popups (Send/Delete/Pay/Install/Security stay guarded).
+          </span>
+          <button
+            type="button"
+            onClick={() => void handleModeChange('armed_guarded')}
+            className="rounded-lg bg-green-600 px-3 py-1 text-xs font-semibold text-white hover:bg-green-500"
+          >
+            Switch to Armed (Auto)
+          </button>
+        </div>
       )}
 
       {/* Deliberate Task & Gate-5 Voice Command Bar */}

@@ -15,8 +15,14 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
 import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
 import threading
 import time
+from typing import Any
 
 from desktop_hands.actions import (
     ActionKind,
@@ -60,6 +66,276 @@ KEYEVENTF_UNICODE = 0x0004
 KEYEVENTF_SCANCODE = 0x0008
 
 VISOR_EXTRA_INFO = 0x56495352  # "VISR" tag on synthetic events
+
+
+# Strictly allowlisted benign installed productivity/browser Windows apps.
+# NEVER includes shells (cmd/powershell), installers, admin tools, or security software.
+SAFE_LAUNCH_APPS: dict[str, dict[str, Any]] = {
+    "edge": {
+        "display": "Microsoft Edge",
+        "process_names": ("msedge.exe",),
+        "exe_candidates": (
+            r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe",
+            r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe",
+        ),
+        "which_names": ("msedge.exe",),
+    },
+    "chrome": {
+        "display": "Google Chrome",
+        "process_names": ("chrome.exe",),
+        "exe_candidates": (
+            r"%ProgramFiles%\Google\Chrome\Application\chrome.exe",
+            r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe",
+            r"%LocalAppData%\Google\Chrome\Application\chrome.exe",
+        ),
+        "which_names": ("chrome.exe",),
+    },
+    "firefox": {
+        "display": "Mozilla Firefox",
+        "process_names": ("firefox.exe",),
+        "exe_candidates": (
+            r"%ProgramFiles%\Mozilla Firefox\firefox.exe",
+            r"%ProgramFiles(x86)%\Mozilla Firefox\firefox.exe",
+        ),
+        "which_names": ("firefox.exe",),
+    },
+    "notepad": {
+        "display": "Notepad",
+        "process_names": ("notepad.exe",),
+        "exe_candidates": (r"%SystemRoot%\System32\notepad.exe",),
+        "which_names": ("notepad.exe",),
+    },
+    "calculator": {
+        "display": "Calculator",
+        "process_names": ("calculatorapp.exe", "calc.exe"),
+        "exe_candidates": (r"%SystemRoot%\System32\calc.exe",),
+        "which_names": ("calc.exe",),
+    },
+    "explorer": {
+        "display": "File Explorer",
+        "process_names": ("explorer.exe",),
+        "exe_candidates": (r"%SystemRoot%\explorer.exe",),
+        "which_names": ("explorer.exe",),
+    },
+    "vscode": {
+        "display": "Visual Studio Code",
+        "process_names": ("code.exe",),
+        "exe_candidates": (
+            r"%LocalAppData%\Programs\Microsoft VS Code\Code.exe",
+            r"%ProgramFiles%\Microsoft VS Code\Code.exe",
+        ),
+        "which_names": (),
+    },
+    "outlook": {
+        "display": "Microsoft Outlook",
+        "process_names": ("olk.exe", "outlook.exe"),
+        "exe_candidates": (
+            r"%LocalAppData%\Microsoft\WindowsApps\olk.exe",
+            r"%ProgramFiles%\Microsoft Office\root\Office16\OUTLOOK.EXE",
+            r"%ProgramFiles(x86)%\Microsoft Office\root\Office16\OUTLOOK.EXE",
+        ),
+        "which_names": ("olk.exe",),
+    },
+    "teams": {
+        "display": "Microsoft Teams",
+        "process_names": ("ms-teams.exe", "teams.exe"),
+        "exe_candidates": (r"%LocalAppData%\Microsoft\WindowsApps\ms-teams.exe",),
+        "which_names": ("ms-teams.exe",),
+    },
+    "word": {
+        "display": "Microsoft Word",
+        "process_names": ("winword.exe",),
+        "exe_candidates": (
+            r"%ProgramFiles%\Microsoft Office\root\Office16\WINWORD.EXE",
+            r"%ProgramFiles(x86)%\Microsoft Office\root\Office16\WINWORD.EXE",
+        ),
+        "which_names": (),
+    },
+    "excel": {
+        "display": "Microsoft Excel",
+        "process_names": ("excel.exe",),
+        "exe_candidates": (
+            r"%ProgramFiles%\Microsoft Office\root\Office16\EXCEL.EXE",
+            r"%ProgramFiles(x86)%\Microsoft Office\root\Office16\EXCEL.EXE",
+        ),
+        "which_names": (),
+    },
+    "powerpoint": {
+        "display": "Microsoft PowerPoint",
+        "process_names": ("powerpnt.exe",),
+        "exe_candidates": (
+            r"%ProgramFiles%\Microsoft Office\root\Office16\POWERPNT.EXE",
+            r"%ProgramFiles(x86)%\Microsoft Office\root\Office16\POWERPNT.EXE",
+        ),
+        "which_names": (),
+    },
+    "claude": {
+        "display": "Claude",
+        "process_names": ("claude.exe",),
+        "exe_candidates": (r"%LocalAppData%\AnthropicClaude\claude.exe",),
+        "which_names": (),
+    },
+    "slack": {
+        "display": "Slack",
+        "process_names": ("slack.exe",),
+        "exe_candidates": (r"%LocalAppData%\slack\slack.exe",),
+        "which_names": (),
+    },
+    "spotify": {
+        "display": "Spotify",
+        "process_names": ("spotify.exe",),
+        "exe_candidates": (
+            r"%AppData%\Spotify\Spotify.exe",
+            r"%LocalAppData%\Microsoft\WindowsApps\Spotify.exe",
+        ),
+        "which_names": (),
+    },
+}
+
+APP_CANONICAL_ALIASES: dict[str, str] = {
+    "edge": "edge",
+    "microsoft edge": "edge",
+    "msedge": "edge",
+    "ms edge": "edge",
+    "chrome": "chrome",
+    "google chrome": "chrome",
+    "firefox": "firefox",
+    "mozilla firefox": "firefox",
+    "notepad": "notepad",
+    "calculator": "calculator",
+    "calc": "calculator",
+    "explorer": "explorer",
+    "file explorer": "explorer",
+    "vscode": "vscode",
+    "vs code": "vscode",
+    "code": "vscode",
+    "visual studio code": "vscode",
+    "outlook": "outlook",
+    "microsoft outlook": "outlook",
+    "teams": "teams",
+    "microsoft teams": "teams",
+    "word": "word",
+    "microsoft word": "word",
+    "excel": "excel",
+    "microsoft excel": "excel",
+    "powerpoint": "powerpoint",
+    "microsoft powerpoint": "powerpoint",
+    "claude": "claude",
+    "slack": "slack",
+    "spotify": "spotify",
+}
+
+
+def resolve_safe_app_executable(app_key: str) -> Path | None:
+    """Resolve a strictly allowlisted app key to a verified local .exe path."""
+    spec = SAFE_LAUNCH_APPS.get((app_key or "").strip().lower())
+    if spec is None:
+        return None
+    for raw_cand in spec.get("exe_candidates", ()):
+        expanded = Path(os.path.expandvars(raw_cand))
+        if expanded.is_file() and expanded.suffix.lower() == ".exe":
+            return expanded
+    for name in spec.get("which_names", ()):
+        found = shutil.which(name)
+        if found and found.lower().endswith(".exe") and Path(found).is_file():
+            return Path(found)
+    return None
+
+
+def parse_direct_app_launch_goal(goal: str) -> tuple[str, bool] | None:
+    """Parse pure app-launch goals (typed or spoken) into (canonical_app_key, force_new_window).
+
+    Handles punctuation and spoken repetitions like 'Open, edge, open edge.',
+    'open an edge browser', 'please open microsoft edge', or 'open a new edge window'.
+    Returns None for multi-step goals (e.g. 'open edge and go to xero.com') or unknown apps.
+    """
+    cleaned = re.sub(r"[.,!?;:]+", " ", (goal or "").lower())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return None
+    # Multi-step / web / non-launch cues must stay in the full Vision loop
+    if re.search(
+        r"\b(and|then|search|type|write|click|scroll|highlight|without|http|www|tab|file|folder|link|url|page|email|message|send|delete)\b",
+        cleaned,
+    ) or any(tok in cleaned for tok in (".com", ".au", ".org", ".net", "://")):
+        return None
+
+    # Handle spoken repetitions ("open edge open edge") by taking the final open/launch clause
+    matches = list(
+        re.finditer(
+            r"\b(?:open|launch|start|switch\s+to|focus|bring\s+up)\s+([a-z0-9 ]{1,48}?)(?=\s+(?:open|launch|start|switch\s+to|focus|bring\s+up)\b|$)",
+            cleaned,
+        )
+    )
+    if not matches:
+        return None
+
+    phrase = matches[-1].group(1).strip()
+    phrase = re.sub(r"\bplease\b", "", phrase).strip()
+    force_new = False
+    if re.search(r"\bnew\b", phrase):
+        force_new = True
+        phrase = re.sub(r"\bnew\b", "", phrase).strip()
+    # Strip optional leading articles & trailing generic nouns ("an edge browser" -> "edge")
+    phrase = re.sub(r"^(?:a|an|the|my)\s+", "", phrase).strip()
+    phrase = re.sub(r"\s+(?:browser|app|application|window|program)$", "", phrase).strip()
+    phrase = re.sub(r"\s+", " ", phrase).strip()
+
+    canonical = APP_CANONICAL_ALIASES.get(phrase)
+    if not canonical:
+        return None
+    return canonical, force_new
+
+
+def _focus_existing_app_window(process_names: tuple[str, ...]) -> bool:
+    """Restore and focus an existing visible top-level window for a known process."""
+    try:
+        import win32con
+        import win32gui
+        import win32process
+        import psutil
+    except Exception:
+        return False
+
+    targets = {p.lower() for p in process_names}
+    found_hwnd: list[int] = []
+
+    def _enum_cb(hwnd: int, _extra: Any) -> bool:
+        if found_hwnd or not win32gui.IsWindowVisible(hwnd):
+            return True
+        try:
+            title = (win32gui.GetWindowText(hwnd) or "").strip()
+            if not title:
+                return True
+            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+            if (right - left) < 80 or (bottom - top) < 40:
+                return True
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            proc = psutil.Process(pid).name().lower()
+            if proc in targets:
+                found_hwnd.append(hwnd)
+                return False
+        except Exception:
+            return True
+        return True
+
+    try:
+        win32gui.EnumWindows(_enum_cb, None)
+        if not found_hwnd:
+            return False
+        hwnd = found_hwnd[0]
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        else:
+            win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+        try:
+            # Alt-key nudge bypasses Windows foreground lock cleanly without UIPI elevation
+            win32gui.SetForegroundWindow(hwnd)
+        except Exception:
+            return False
+        return True
+    except Exception:
+        return False
 
 
 VK_MAP: dict[str, tuple[int, bool]] = {
@@ -643,6 +919,41 @@ class Win32InputExecutor:
             else:
                 inputs = _build_type_text_inputs(text, press_enter=action.press_enter)
                 sent_count = _send_inputs(inputs) if inputs else 1
+        elif kind == ActionKind.LAUNCH_APP:
+            app_key = (action.app_name or "").strip().lower()
+            spec = SAFE_LAUNCH_APPS.get(app_key)
+            if spec is None:
+                return ExecutionResult(
+                    executed=False,
+                    interrupted=False,
+                    elapsed_ms=round((time.perf_counter_ns() - t0) / 1_000_000.0, 3),
+                    detail=f"App '{action.app_name}' is not in the allowlisted safe-launch catalog.",
+                )
+            display_name = str(spec["display"])
+            proc_names: tuple[str, ...] = tuple(spec["process_names"])
+            if not action.force_new_window and _focus_existing_app_window(proc_names):
+                return ExecutionResult(
+                    executed=True,
+                    interrupted=False,
+                    elapsed_ms=round((time.perf_counter_ns() - t0) / 1_000_000.0, 3),
+                    detail=f"Focused existing {display_name} window.",
+                )
+            exe_path = resolve_safe_app_executable(app_key)
+            if exe_path is None:
+                return ExecutionResult(
+                    executed=False,
+                    interrupted=False,
+                    elapsed_ms=round((time.perf_counter_ns() - t0) / 1_000_000.0, 3),
+                    detail=f"{display_name} executable not found at standard Windows paths.",
+                )
+            # Safe direct Popen of verified first-party binary (shell=False, zero untrusted args)
+            subprocess.Popen([str(exe_path)], close_fds=True)
+            return ExecutionResult(
+                executed=True,
+                interrupted=False,
+                elapsed_ms=round((time.perf_counter_ns() - t0) / 1_000_000.0, 3),
+                detail=f"Launched {display_name}.",
+            )
         elif kind == ActionKind.WAIT:
             remaining_s = min(action.wait_ms, 5000) / 1000.0
             deadline = time.monotonic() + remaining_s

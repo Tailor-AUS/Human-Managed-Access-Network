@@ -1371,5 +1371,23 @@ app.include_router(_desktop_router.router)
 # ── Dev entrypoint ──────────────────────────────────────────────────
 
 if __name__ == "__main__":
+    import argparse
     import uvicorn
+
+    parser = argparse.ArgumentParser(description=".HMAN Member Bridge")
+    parser.add_argument(
+        "--widget",
+        action="store_true",
+        help="Also launch the Clippy-style floating .HMAN desktop companion widget (no browser needed)",
+    )
+    args, _unknown = parser.parse_known_args()
+    if args.widget:
+        from desktop_hands.widget import launch_widget_process
+
+        threading.Thread(
+            target=launch_widget_process,
+            kwargs={"base_url": "http://127.0.0.1:8765"},
+            name="hman-clippy-widget",
+            daemon=True,
+        ).start()
     uvicorn.run(app, host="127.0.0.1", port=8765, log_level="info")

@@ -28,10 +28,16 @@ from desktop_hands.backends import (
 from desktop_hands.config import BackendProvider
 from desktop_hands.continuity import TaskStatus
 from desktop_hands.coordinates import MonitorInfo, Rect, monitor_px_to_normalized, normalized_to_monitor_px
-from desktop_hands.executor import _resolve_monitor_safe
+from desktop_hands.executor import (
+    SAFE_LAUNCH_APPS,
+    _resolve_monitor_safe,
+    parse_direct_app_launch_goal,
+    resolve_safe_app_executable,
+)
 from desktop_hands.observation import (
     encode_frame_cv2,
     encode_high_res_crop,
+    inspect_foreground_window,
     list_visible_windows,
 )
 
@@ -130,8 +136,11 @@ def _is_highlight_only_goal(goal: str) -> bool:
 
 
 def _is_app_launch_goal(goal: str) -> bool:
-    """Detect simple app-launch goals ('open chrome', 'launch notepad') where stray typing must open Start first."""
-    g = (goal or "").strip().lower()
+    """Detect simple app-launch goals ('open chrome', 'Open, edge, open edge.') where stray typing must open Start first."""
+    import re
+
+    g = re.sub(r"[.,!?;:]+", " ", (goal or "").lower())
+    g = " ".join(g.split())
     if not any(g.startswith(p) for p in ("open ", "launch ", "start ")):
         return False
     if any(
@@ -139,7 +148,7 @@ def _is_app_launch_goal(goal: str) -> bool:
         for tok in ("type ", "write ", "search ", "http", ".com", ".au", ".org", "url", "tab", "link", "file", "folder")
     ):
         return False
-    return len(g.split()) <= 4
+    return len(g.split()) <= 6
 
 
 def _ocr_words_in_crop_norm(ocr_words: list[dict[str, Any]], crop_bounds: Rect) -> list[dict[str, Any]]:
@@ -541,6 +550,126 @@ class DesktopAgentRunner:
         reobserve_retries = 0
 
         try:
+            # 0. FAST DETERMINISTIC ALLOWLISTED APP LAUNCH (e.g. "open edge", "Open, edge, open edge.")
+            # Runs straight through SafetyPolicyEngine + armed_mode (dry_run previews, confirm_each
+            # asks once, armed_guarded launches in < 50 ms with zero Vision round-trips!).
+            direct_app = parse_direct_app_launch_goal(goal)
+            if direct_app is not None:
+                app_key, force_new = direct_app
+                spec = SAFE_LAUNCH_APPS.get(app_key)
+                if spec is not None and resolve_safe_app_executable(app_key) is not None:
+                    step_t0 = time.perf_counter_ns()
+                    topo = self._worker._refresh_topology()
+                    mon = _resolve_monitor_safe(topo, mon_id)
+                    mon_id = mon.monitor_id
+                    display_name = str(spec["display"])
+                    proc_names = {p.lower() for p in spec["process_names"]}
+                    fg_now, fg_ms = self._worker._inspect_foreground_bounded()
+                    if not force_new and (fg_now.process_name or "").lower() in proc_names:
+                        self._finish_state(
+                            task_id,
+                            "completed",
+                            TaskStatus.COMPLETED,
+                            f"{display_name} is already open in front.",
+                        )
+                        return
+                    # If we resumed right after an approved launch_app step, check if the window is already up
+                    if any(
+                        "-> executed" in h.lower() and display_name.lower() in h.lower()
+                        for h in self._history_lines
+                    ):
+                        vis_now = list_visible_windows(topo, limit=18)
+                        if any((w.get("process_name") or "").lower() in proc_names for w in vis_now):
+                            self._finish_state(
+                                task_id,
+                                "completed",
+                                TaskStatus.COMPLETED,
+                                f"Opened {display_name}.",
+                            )
+                            return
+
+                    launch_action = DesktopAction(
+                        kind=ActionKind.LAUNCH_APP,
+                        app_name=app_key,
+                        force_new_window=force_new,
+                        intent=f"Open {display_name}",
+                        monitor_id=mon_id,
+                    )
+                    self._set_phase("acting", f"Opening {display_name}…")
+                    with self._lock:
+                        self._last_planned_action = action_summary(launch_action)
+                    act_res = self._worker.act(
+                        {"action": launch_action.model_dump()},
+                        abort_event=run_abort,
+                        record_step_in_store=False,
+                    )
+                    total_ms = round((time.perf_counter_ns() - step_t0) / 1e6, 2)
+                    exec_ms = float((act_res.get("latency_ms") or {}).get("exec_ms", 0.0))
+                    step_lat = {
+                        "op": "e2e_launch_app",
+                        "capture_ms": 0.0,
+                        "encode_ms": 0.0,
+                        "ocr_ms": 0.0,
+                        "infer_ms": 0.0,
+                        "foreground_ms": round(fg_ms, 2),
+                        "exec_ms": exec_ms,
+                        "total_ms": total_ms,
+                        "ts": round(time.time(), 2),
+                    }
+                    self._worker._push_latency(step_lat)
+                    status = str(act_res.get("status") or "")
+                    self._record_step_telemetry(
+                        task_id,
+                        intent=launch_action.intent,
+                        action_json=action_summary(launch_action),
+                        verdict=str(act_res.get("verdict") or "allow"),
+                        outcome=status,
+                        latency={"exec_ms": exec_ms, "total_ms": total_ms},
+                    )
+                    with self._lock:
+                        self._last_step_latency = step_lat
+                    if status == "dry_run":
+                        self._finish_state(
+                            task_id,
+                            "dry_run_preview",
+                            TaskStatus.PAUSED,
+                            f"Dry Run preview: Open {display_name} — switch to Armed to launch live.",
+                        )
+                        return
+                    if status == "awaiting_confirmation":
+                        msg = str(act_res.get("reason") or f"Approve opening {display_name}.")
+                        with self._lock:
+                            self._state = "awaiting_confirmation"
+                            self._phase = "awaiting_confirmation"
+                            self._last_message = msg
+                        self._set_phase("awaiting_confirmation", msg)
+                        return
+                    if status == "executed":
+                        self._history_lines.append(f"launch_app {app_key} -> executed")
+                        # Poll briefly until the app window appears in front (interruptible)
+                        wait_deadline = time.monotonic() + 2.2
+                        while time.monotonic() < wait_deadline and self._is_current_run(run_id, run_abort):
+                            fg_chk, _ = inspect_foreground_window()
+                            if (fg_chk.process_name or "").lower() in proc_names:
+                                break
+                            if not self._sleep_interruptible(0.1, run_abort):
+                                return
+                        self._finish_state(
+                            task_id,
+                            "completed",
+                            TaskStatus.COMPLETED,
+                            f"Opened {display_name}.",
+                        )
+                        return
+                    if status == "block_and_yield":
+                        self._finish_state(
+                            task_id,
+                            "paused",
+                            TaskStatus.PAUSED,
+                            str(act_res.get("reason") or "Blocked by Windows security boundary."),
+                        )
+                        return
+
             # Verify backend readiness (auto-recovering if local Ollama came online after boot)
             readiness = check_backend_readiness(self._worker.config.models)
             if not readiness.get("ready") and hasattr(self._worker, "_maybe_autorecover_backend"):
@@ -969,6 +1098,15 @@ class DesktopAgentRunner:
                     ):
                         action = action.model_copy(update={"expected_process": fg.process_name})
 
+                    # When typing an app name into the open Windows Start Menu, always commit with Enter
+                    if (
+                        action.kind == ActionKind.TYPE_TEXT
+                        and start_menu_open
+                        and _is_app_launch_goal(goal)
+                        and not action.press_enter
+                    ):
+                        action = action.model_copy(update={"press_enter": True})
+
                     # Stuck-loop guard: detect identical repeated actions with negligible screen change
                     act_sig = (
                         action.kind.value,
@@ -1142,15 +1280,37 @@ class DesktopAgentRunner:
                         self._pending_call_results = call_results_this_turn
 
                 settle_s = 0.22
-                if any(
+                launched_from_start = any(
                     p.action is not None
-                    and p.action.kind == ActionKind.KEY_PRESS
-                    and (p.action.key or "").lower() in ("win", "lwin", "rwin")
+                    and p.action.kind == ActionKind.TYPE_TEXT
+                    and start_menu_open
+                    and (p.action.press_enter or _is_app_launch_goal(goal))
                     for p in proposals
-                ):
-                    settle_s = 0.45
-                if should_continue_loop and not self._sleep_interruptible(settle_s, run_abort):
-                    break
+                )
+                if launched_from_start:
+                    # Wait interruptibly for the launched app window to replace SearchHost.exe
+                    deadline = time.monotonic() + 1.4
+                    while time.monotonic() < deadline and self._is_current_run(run_id, run_abort):
+                        fg_post, _ = inspect_foreground_window()
+                        if (fg_post.process_name or "").lower() not in (
+                            "searchhost.exe",
+                            "startmenuexperiencehost.exe",
+                            "searchapp.exe",
+                        ):
+                            self._sleep_interruptible(0.25, run_abort)
+                            break
+                        if not self._sleep_interruptible(0.08, run_abort):
+                            break
+                else:
+                    if any(
+                        p.action is not None
+                        and p.action.kind == ActionKind.KEY_PRESS
+                        and (p.action.key or "").lower() in ("win", "lwin", "rwin")
+                        for p in proposals
+                    ):
+                        settle_s = 0.45
+                    if should_continue_loop and not self._sleep_interruptible(settle_s, run_abort):
+                        break
 
             if not self._is_current_run(run_id, run_abort):
                 return

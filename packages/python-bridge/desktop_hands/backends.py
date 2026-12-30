@@ -1142,6 +1142,8 @@ def _resolve_target_app_status(
         return None
     # Use the final command clause when speech repeats ("open edge open edge")
     target = re.sub(r"\s+", " ", matches[-1].group(1)).strip()
+    target = re.sub(r"^(?:a|an|the|my|new)\s+", "", target).strip()
+    target = re.sub(r"\s+(?:browser|app|application|window|please)$", "", target).strip()
     if not target or len(target.split()) > 3 or any(
         bad in target for bad in ("taskbar", "window", "tab", "file", "folder", "link", "url", "page", "menu", "without", "click")
     ):

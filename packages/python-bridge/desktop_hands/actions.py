@@ -34,6 +34,7 @@ class ActionKind(str, Enum):
     KEY_UP = "key_up"
     HOTKEY = "hotkey"
     TYPE_TEXT = "type_text"
+    LAUNCH_APP = "launch_app"
     REQUEST_HIGH_RES_CROP = "request_high_res_crop"
     ANNOTATE = "annotate"
     WAIT = "wait"
@@ -62,6 +63,8 @@ class DesktopAction(BaseModel):
     keys: list[str] = Field(default_factory=list)
     text: str | None = None
     press_enter: bool = False
+    app_name: str | None = None
+    force_new_window: bool = False
     direction: ScrollDirection | None = None
     magnitude_px: int = Field(default=300, ge=1, le=5000)
     crop_width_px: int = Field(default=640, ge=64, le=3440)

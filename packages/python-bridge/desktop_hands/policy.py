@@ -16,6 +16,7 @@ from enum import Enum
 
 from desktop_hands.actions import ActionKind, DesktopAction
 from desktop_hands.config import SafetyConfig
+from desktop_hands.executor import SAFE_LAUNCH_APPS
 
 
 class PolicyVerdict(str, Enum):
@@ -124,6 +125,20 @@ class SafetyPolicyEngine:
                         f"'{fg.window_title}'); yielding to user."
                     ),
                     rule_id="protected_app_boundary",
+                    requires_release_holds=True,
+                )
+
+        # 4b. Safe app-launch allowlist gate (blocks arbitrary binaries/shells/admin tools).
+        if action.kind == ActionKind.LAUNCH_APP:
+            app_key = (action.app_name or "").strip().lower()
+            if app_key not in SAFE_LAUNCH_APPS:
+                return PolicyDecision(
+                    verdict=PolicyVerdict.BLOCK_AND_YIELD,
+                    reason=(
+                        f"App '{action.app_name}' is not in the sovereign safe-launch allowlist; "
+                        "yielding to user."
+                    ),
+                    rule_id="unapproved_app_launch",
                     requires_release_holds=True,
                 )
 
